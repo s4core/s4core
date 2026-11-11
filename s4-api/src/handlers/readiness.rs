@@ -48,6 +48,11 @@ pub async fn readiness(State(state): State<AppState>) -> Response {
 }
 
 fn pending_reason(state: &AppState) -> Option<&'static str> {
+    // A poisoned index refuses every write until a restart, in every mode:
+    // a load balancer takes the node out instead of sending it writes.
+    if state.index_write_state.is_poisoned() {
+        return Some("index_poisoned");
+    }
     // Single and gateway modes publish no cluster health and retain their
     // readiness without waiting for cluster recovery gates.
     let health = state.cluster_admin_service.cluster_health()?;

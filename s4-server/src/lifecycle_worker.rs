@@ -161,6 +161,12 @@ impl LifecycleWorker {
 
         loop {
             timer.tick().await;
+            // A poisoned index takes no deletes until the node restarts; the
+            // disk monitor reports it, so a skipped run adds no line of its own.
+            if self.storage.read().await.index_write_state().is_poisoned() {
+                tracing::debug!("Lifecycle evaluation skipped: the metadata index refuses writes");
+                continue;
+            }
             info!("Starting lifecycle policy evaluation");
 
             let start = std::time::Instant::now();
@@ -382,17 +388,42 @@ impl LifecycleWorker {
         rules: &[&LifecycleRule],
     ) -> Result<LifecycleStats, anyhow::Error> {
         let mut stats = LifecycleStats::default();
-        let storage = self.storage.read().await;
-
-        // Get versioning status
+        // Resolve versioning before taking the listing lock: a second read
+        // acquisition could otherwise wait behind a queued writer.
         let versioning_status = self.get_versioning_status(bucket).await?;
+        let storage = self.storage.read().await;
         debug!(
             "Bucket '{}' versioning status: {:?}",
             bucket, versioning_status
         );
 
         // List all objects in bucket (limit to reasonable number)
-        let objects = storage.list_objects(bucket, "", 100_000).await?;
+        let mut objects = storage.list_objects(bucket, "", 100_000).await?;
+        if versioning_status != VersioningStatus::Unversioned {
+            // ListObjects hides delete markers. Their version lists remain in
+            // the native index, including keys with no live current object.
+            let prefix = format!("{bucket}/");
+            let mut seen: std::collections::HashSet<String> =
+                objects.iter().map(|(key, _)| key.clone()).collect();
+            for (full_key, versions) in
+                storage.index_db().list_version_lists(&prefix, 100_000).await?
+            {
+                let Some(key) = full_key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if seen.contains(key) {
+                    continue;
+                }
+                if let Some(version_id) = versions.versions.first() {
+                    let record = storage.index_db().get(&format!("{full_key}#{version_id}")).await?
+                        .ok_or_else(|| anyhow::anyhow!("Lifecycle version list references a missing record: {full_key}#{version_id}"))?;
+                    if record.is_delete_marker {
+                        seen.insert(key.to_string());
+                        objects.push((key.to_string(), record));
+                    }
+                }
+            }
+        }
         debug!("Found {} objects in bucket '{}'", objects.len(), bucket);
 
         // Release storage lock before processing
@@ -462,93 +493,58 @@ impl LifecycleWorker {
                         stats.objects_deleted += 1;
                     }
                 } else {
-                    storage.delete_object_versioned(bucket, key, None, versioning_status).await?;
-                    stats.objects_deleted += 1;
+                    // Recheck under the same write lock as deletion. A new
+                    // object written after the scan must not inherit expiry.
+                    if let KeyVersion::Live(current) = storage.key_version(bucket, key).await? {
+                        if current.created_at == evaluated.created_at
+                            && current.version_id == evaluated.version_id
+                            && current.file_id == evaluated.file_id
+                            && current.offset == evaluated.offset
+                            && current.content_hash == evaluated.content_hash
+                            && evaluate_rule(rule, key, current.created_at, false, self.now())
+                                .expire_current
+                        {
+                            storage
+                                .delete_object_versioned(bucket, key, None, versioning_status)
+                                .await?;
+                            stats.objects_deleted += 1;
+                        }
+                    }
                 }
             }
         }
 
-        // Action 2: Check and expire noncurrent versions
+        // Native version lists are ordered newest first. Hold the application
+        // write lock through the decision and mutation so a concurrent PUT or
+        // explicit version deletion cannot promote a candidate to current.
         if result.check_noncurrent && versioning_status != VersioningStatus::Unversioned {
-            if let Some(ref noncurrent_exp) = rule.noncurrent_version_expiration {
-                // Collect versions to delete
-                let mut versions_to_delete = Vec::new();
-
-                {
-                    let storage = self.storage.read().await;
-                    // Get version list
-                    let version_list_key = format!("__s4_versions_{}/{}", bucket, key);
-                    if let Ok((data, _)) =
-                        storage.get_object(SYSTEM_BUCKET, &version_list_key).await
+            if let Some(ref expiration) = rule.noncurrent_version_expiration {
+                let storage = self.storage.write().await;
+                let versions = read_native_versions(&storage, bucket, key).await?;
+                // Oldest first keeps every candidate's immediate newer record
+                // available while the pass removes intermediate generations.
+                for pair in versions.windows(2).rev() {
+                    let (version_id, record) = &pair[1];
+                    if record.is_delete_marker
+                        || !should_expire_noncurrent_version(
+                            pair[0].1.created_at,
+                            expiration,
+                            self.now(),
+                        )
                     {
-                        if let Ok(version_list_json) = String::from_utf8(data) {
-                            if let Ok(version_list) =
-                                serde_json::from_str::<s4_core::storage::VersionList>(
-                                    &version_list_json,
-                                )
-                            {
-                                // Skip current version (index 0), process noncurrent versions
-                                for i in 1..version_list.versions.len() {
-                                    let version_id = &version_list.versions[i];
-                                    let version_key = format!("{}/{}#{}", bucket, key, version_id);
-
-                                    if let Ok(version_record) =
-                                        storage.head_object(SYSTEM_BUCKET, &version_key).await
-                                    {
-                                        // Skip delete markers
-                                        if version_record.is_delete_marker {
-                                            continue;
-                                        }
-
-                                        // Calculate when this version became noncurrent
-                                        // (when the previous version was created)
-                                        let became_noncurrent_at = if i > 0 {
-                                            let newer_vid = &version_list.versions[i - 1];
-                                            let newer_key =
-                                                format!("{}/{}#{}", bucket, key, newer_vid);
-                                            if let Ok(newer_record) =
-                                                storage.head_object(SYSTEM_BUCKET, &newer_key).await
-                                            {
-                                                newer_record.created_at
-                                            } else {
-                                                version_record.created_at
-                                            }
-                                        } else {
-                                            version_record.created_at
-                                        };
-
-                                        if should_expire_noncurrent_version(
-                                            became_noncurrent_at,
-                                            noncurrent_exp,
-                                            self.now(),
-                                        ) {
-                                            versions_to_delete.push(version_id.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        continue;
                     }
-                }
-
-                // Delete collected versions
-                for version_id in versions_to_delete {
                     if self.config.dry_run {
                         info!(
-                            "[DRY-RUN] Would expire noncurrent version: {}/{} ({})",
-                            bucket, key, version_id
+                            bucket,
+                            key, version_id, "[DRY-RUN] Would expire noncurrent version"
                         );
                     } else {
-                        debug!(
-                            "Expiring noncurrent version: {}/{} ({})",
-                            bucket, key, version_id
-                        );
-                        let storage = self.storage.write().await;
                         storage
                             .delete_object_versioned(
                                 bucket,
                                 key,
-                                Some(&version_id),
+                                Some(version_id),
                                 versioning_status,
                             )
                             .await?;
@@ -558,56 +554,27 @@ impl LifecycleWorker {
             }
         }
 
-        // Action 3: Cleanup expired delete markers
         if result.cleanup_delete_markers && versioning_status != VersioningStatus::Unversioned {
-            let storage = self.storage.read().await;
-            let version_list_key = format!("__s4_versions_{}/{}", bucket, key);
-            if let Ok((data, _)) = storage.get_object(SYSTEM_BUCKET, &version_list_key).await {
-                if let Ok(version_list_json) = String::from_utf8(data) {
-                    if let Ok(version_list) =
-                        serde_json::from_str::<s4_core::storage::VersionList>(&version_list_json)
-                    {
-                        // Check if latest version is a delete marker and it's the only version
-                        if !version_list.versions.is_empty() {
-                            let latest_vid = &version_list.versions[0];
-                            let latest_key = format!("{}/{}#{}", bucket, key, latest_vid);
-
-                            if let Ok(latest_record) =
-                                storage.head_object(SYSTEM_BUCKET, &latest_key).await
-                            {
-                                if is_expired_delete_marker(
-                                    latest_record.is_delete_marker,
-                                    version_list.versions.len(),
-                                ) {
-                                    if self.config.dry_run {
-                                        info!(
-                                            "[DRY-RUN] Would remove expired delete marker: {}/{} ({})",
-                                            bucket, key, latest_vid
-                                        );
-                                    } else {
-                                        debug!(
-                                            "Removing expired delete marker: {}/{} ({})",
-                                            bucket, key, latest_vid
-                                        );
-                                        // Drop read lock, acquire write lock
-                                        drop(storage);
-                                        {
-                                            let storage = self.storage.write().await;
-                                            storage
-                                                .delete_object_versioned(
-                                                    bucket,
-                                                    key,
-                                                    Some(latest_vid),
-                                                    versioning_status,
-                                                )
-                                                .await?;
-                                            stats.delete_markers_removed += 1;
-                                        }
-                                        let _storage = self.storage.read().await;
-                                    }
-                                }
-                            }
-                        }
+            let storage = self.storage.write().await;
+            // Re-read after noncurrent expiration: the marker may now be alone.
+            let versions = read_native_versions(&storage, bucket, key).await?;
+            if let Some((version_id, record)) = versions.first() {
+                if is_expired_delete_marker(record.is_delete_marker, versions.len()) {
+                    if self.config.dry_run {
+                        info!(
+                            bucket,
+                            key, version_id, "[DRY-RUN] Would remove expired delete marker"
+                        );
+                    } else {
+                        storage
+                            .delete_object_versioned(
+                                bucket,
+                                key,
+                                Some(version_id),
+                                versioning_status,
+                            )
+                            .await?;
+                        stats.delete_markers_removed += 1;
                     }
                 }
             }
@@ -615,6 +582,23 @@ impl LifecycleWorker {
 
         Ok(stats)
     }
+}
+
+/// Read the native index without hiding delete markers or inventing an age
+/// for a missing record. An inconsistent list fails the pass and can be retried.
+async fn read_native_versions(
+    storage: &BitcaskStorageEngine,
+    bucket: &str,
+    key: &str,
+) -> Result<Vec<(String, IndexRecord)>, anyhow::Error> {
+    let versions = storage.index_db().get_version_list(bucket, key).await?;
+    let mut records = Vec::with_capacity(versions.versions.len());
+    for version_id in versions.versions {
+        let record = storage.index_db().get(&format!("{bucket}/{key}#{version_id}")).await?
+            .ok_or_else(|| anyhow::anyhow!("Lifecycle version list references a missing record: {bucket}/{key}#{version_id}"))?;
+        records.push((version_id, record));
+    }
+    Ok(records)
 }
 
 /// Expires the object at `bucket/key` on a cluster node by leaving its
@@ -875,5 +859,249 @@ mod tests {
             storage.key_version("bucket", "rewritten").await.unwrap(),
             KeyVersion::Live(record) if record.hlc_timestamp == 20
         ));
+    }
+}
+
+#[cfg(test)]
+mod disk_admission_lifecycle_tests {
+    use super::*;
+    use s4_core::storage::{
+        capacity::{CapacityError, CapacitySource, DiskCapacity},
+        disk_guard::{DiskGuard, DiskGuardConfig, DiskSpaceState},
+    };
+    use std::{
+        collections::HashMap,
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+    struct Source(AtomicU64);
+    impl CapacitySource for Source {
+        fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+            Ok(DiskCapacity {
+                total_bytes: 64 * 1024 * 1024,
+                available_bytes: self.0.load(Ordering::SeqCst),
+            })
+        }
+    }
+    async fn setup() -> (
+        LifecycleWorker,
+        Arc<DiskGuard>,
+        Arc<Source>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(Source(AtomicU64::new(48 * 1024 * 1024)));
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 8 * 1024 * 1024, Duration::from_secs(1)).unwrap(),
+                source.clone(),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let engine = BitcaskStorageEngine::new(
+            dir.path().join("volumes"),
+            dir.path().join("metadata"),
+            16 * 1024 * 1024,
+            4096,
+            true,
+        )
+        .await
+        .unwrap()
+        .with_write_admission(guard.clone());
+        let rules=[
+            ("current","<Expiration><Days>1</Days></Expiration>"),
+            ("versions","<NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration>"),
+            ("markers","<Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration>"),
+        ];
+        for (bucket, action) in rules {
+            engine
+                .put_object(
+                    SYSTEM_BUCKET,
+                    &format!("{BUCKET_MARKER_PREFIX}{bucket}"),
+                    b"1",
+                    "text/plain",
+                    &HashMap::new(),
+                )
+                .await
+                .unwrap();
+            let xml=format!("<LifecycleConfiguration><Rule><ID>expire</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter>{action}</Rule></LifecycleConfiguration>");
+            engine
+                .put_object(
+                    SYSTEM_BUCKET,
+                    &format!("{LIFECYCLE_CONFIG_PREFIX}{bucket}"),
+                    xml.as_bytes(),
+                    "application/xml",
+                    &HashMap::new(),
+                )
+                .await
+                .unwrap();
+            if bucket != "current" {
+                engine
+                    .put_object(
+                        SYSTEM_BUCKET,
+                        &format!("{VERSIONING_CONFIG_PREFIX}{bucket}"),
+                        b"Enabled",
+                        "text/plain",
+                        &HashMap::new(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        engine
+            .put_object(
+                "current",
+                "expire",
+                b"current",
+                "text/plain",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        engine
+            .put_object_versioned(
+                "versions",
+                "key",
+                b"old",
+                "text/plain",
+                &HashMap::new(),
+                VersioningStatus::Enabled,
+            )
+            .await
+            .unwrap();
+        engine
+            .put_object_versioned(
+                "versions",
+                "key",
+                b"new",
+                "text/plain",
+                &HashMap::new(),
+                VersioningStatus::Enabled,
+            )
+            .await
+            .unwrap();
+        engine
+            .delete_object_versioned("markers", "orphan", None, VersioningStatus::Enabled)
+            .await
+            .unwrap();
+        let worker = LifecycleWorker::new(
+            Arc::new(RwLock::new(engine)),
+            LifecycleConfig {
+                enabled: true,
+                interval_hours: 24,
+                dry_run: false,
+                interval_secs: None,
+                days_ahead: 2,
+            },
+        );
+        (worker, guard, source, dir)
+    }
+    #[tokio::test]
+    async fn disk_admission_full_node_runs_all_three_lifecycle_actions_without_client_refusals() {
+        let recorder = s4_api::prometheus::builder().unwrap().build_recorder();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (worker, guard, source, _dir) = setup().await;
+        source.0.store(2 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let stats = worker.evaluate_once().await.unwrap();
+        assert_eq!(stats.objects_deleted, 1);
+        assert_eq!(stats.versions_deleted, 1);
+        assert_eq!(stats.delete_markers_removed, 1);
+        let storage = worker.storage.read().await;
+        assert!(storage.head_object("current", "expire").await.is_err());
+        assert_eq!(
+            storage.get_object("versions", "key").await.unwrap().0,
+            b"new"
+        );
+        let versions = storage.list_object_versions("versions", "", None, None, 100).await.unwrap();
+        assert_eq!(versions.versions.len(), 1);
+        assert!(storage
+            .list_object_versions("markers", "", None, None, 100)
+            .await
+            .unwrap()
+            .delete_markers
+            .is_empty());
+        assert_eq!(guard.snapshot().state, DiskSpaceState::Full);
+        assert!(guard.snapshot().reserved_bytes > 0);
+        assert!(!recorder.handle().render().contains("s4_disk_write_refused_total"));
+    }
+    #[tokio::test]
+    async fn disk_admission_lifecycle_dry_run_preserves_all_generations_and_markers() {
+        let (mut worker, guard, source, _dir) = setup().await;
+        worker.config.dry_run = true;
+        source.0.store(0, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let stats = worker.evaluate_once().await.unwrap();
+        assert_eq!(
+            (
+                stats.objects_deleted,
+                stats.versions_deleted,
+                stats.delete_markers_removed
+            ),
+            (0, 0, 0)
+        );
+        let storage = worker.storage.read().await;
+        assert!(storage.head_object("current", "expire").await.is_ok());
+        assert_eq!(
+            read_native_versions(&storage, "versions", "key").await.unwrap().len(),
+            2
+        );
+        assert_eq!(
+            read_native_versions(&storage, "markers", "orphan").await.unwrap().len(),
+            1
+        );
+        assert_eq!(guard.snapshot().reserved_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn disk_admission_noncurrent_age_starts_at_the_newer_generation_not_original_creation() {
+        let (mut worker, _, _, _dir) = setup().await;
+        worker.config.days_ahead = 0;
+        let storage = worker.storage.read().await;
+        let versions = read_native_versions(&storage, "versions", "key").await.unwrap();
+        let (version_id, mut old) = versions[1].clone();
+        old.created_at = 1;
+        storage
+            .index_db()
+            .put(&format!("versions/key#{version_id}"), &old)
+            .await
+            .unwrap();
+        drop(storage);
+        let stats = worker.evaluate_once().await.unwrap();
+        assert_eq!(
+            stats.versions_deleted, 0,
+            "the current version was only just created"
+        );
+        assert_eq!(
+            read_native_versions(&*worker.storage.read().await, "versions", "key")
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_exhausted_reclaim_leaves_lifecycle_work_for_a_later_pass() {
+        let (worker, guard, source, _dir) = setup().await;
+        source.0.store(0, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert!(worker.evaluate_once().await.is_err());
+        assert_eq!(
+            worker.storage.read().await.get_object("current", "expire").await.unwrap().0,
+            b"current"
+        );
+        source.0.store(2 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let stats = worker.evaluate_once().await.unwrap();
+        assert_eq!(
+            (
+                stats.objects_deleted,
+                stats.versions_deleted,
+                stats.delete_markers_removed
+            ),
+            (1, 1, 1)
+        );
     }
 }

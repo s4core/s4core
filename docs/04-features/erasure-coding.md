@@ -1913,10 +1913,14 @@ starts again on its own once space is freed. The ratio is measured against the
 filesystem holding each node's data directory — the disk, not the pool's logical
 usage — so a node that shares its filesystem with something else is judged on
 what that something else has taken too. A pool whose sets are all full or all
-deactivated costs space, never availability: the client's write is already
-durable on its RF=3 replicas, so the object stays replicated and is encoded once
-room appears. The set listing says so directly (`full: true` with the measured
-`used_ratio`), and the node logs it once per object it did not encode.
+deactivated keeps a successfully acknowledged RF=3 write replicated: the client
+receives `200`, and no new EC placement is admitted. Encoding later requires both
+available space and the applicable rules of enabled auto-tiering; freeing space
+alone does not enable tiering. The set listing reports `full: true` with the measured
+`used_ratio`, and the node logs each object it did not encode. Replicated fallback
+uses more disk space. Physical disk admission still applies to RF writes and EC
+shards: `507 InsufficientStorage` means insufficient space prevents the required
+write quorum, rather than merely that no erasure set accepts new objects.
 
 This rule arrives with `S4_EC_MULTI_SET_ENABLED=true` and did not exist before
 it: with the switch off, a pool hands every new object to its single set no

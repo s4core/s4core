@@ -77,6 +77,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::task;
 
@@ -152,8 +154,175 @@ const REBALANCE_PREFIX: &[u8] = b"rebalance/";
 /// Digests written per batch while rebuilding.
 const REBUILD_BATCH: usize = 10_000;
 
-fn db_error(error: impl std::fmt::Display) -> StorageError {
-    StorageError::Database(error.to_string())
+/// An error of the index database as a storage error; see
+/// `impl From<fjall::Error> for StorageError`, which tells a poisoned index
+/// apart.
+fn db_error(error: fjall::Error) -> StorageError {
+    StorageError::from(error)
+}
+
+/// Latch the index as poisoned when a write's failure says so. A write may
+/// also fail with its own I/O error after fjall already poisoned the
+/// database; a buffered persist, which fjall refuses once poisoned, tells.
+fn settle_write<T>(
+    db: &Database,
+    state: &super::index_health::IndexWriteState,
+    result: &Result<T, StorageError>,
+) {
+    if let Err(error) = result {
+        if !state.observe(error)
+            && matches!(db.persist(PersistMode::Buffer), Err(fjall::Error::Poisoned))
+        {
+            state.mark_poisoned();
+        }
+    }
+}
+
+/// A new entry may not be created at a location compaction retired: its blob
+/// either moved (the caller read it before the move) or was never moved.
+fn refuse_retired(
+    relocations: &super::relocation::RelocationTable,
+    volume_id: u32,
+    offset: u64,
+) -> Result<(), StorageError> {
+    match relocations.lookup(volume_id, offset) {
+        super::relocation::Relocated::Current => Ok(()),
+        _ => Err(StorageError::VolumeRetired { volume_id, offset }),
+    }
+}
+
+/// Whether a record names a blob in a volume (not inline, external, erasure
+/// coded, or a marker without data).
+fn record_names_blob(record: &IndexRecord) -> bool {
+    !(record.is_delete_marker
+        || record.is_erasure_coded()
+        || record.file_id == u32::MAX
+        || record.file_id == crate::types::EXTERNAL_DATA_FILE_ID)
+}
+
+/// Move a record that names a retired location to the blob's new place.
+/// `Ok(false)` when nothing changed.
+fn translate_record(
+    record: &mut IndexRecord,
+    relocations: &super::relocation::RelocationTable,
+) -> Result<bool, StorageError> {
+    if !record_names_blob(record) {
+        return Ok(false);
+    }
+    match relocations.lookup(record.file_id, record.offset) {
+        super::relocation::Relocated::Current => Ok(false),
+        super::relocation::Relocated::Moved { volume_id, offset } => {
+            record.file_id = volume_id;
+            record.offset = offset;
+            Ok(true)
+        }
+        super::relocation::Relocated::Gone => Err(StorageError::VolumeRetired {
+            volume_id: record.file_id,
+            offset: record.offset,
+        }),
+    }
+}
+
+/// Re-encode `value` with `edit` applied, only when it decodes as `T` and
+/// encodes back to exactly the same bytes: a value of another kind sharing
+/// the keyspace is never rewritten.
+fn rewrite_exact<T: serde::Serialize + serde::de::DeserializeOwned>(
+    value: &mut Vec<u8>,
+    edit: impl FnOnce(&mut T) -> Result<bool, StorageError>,
+) -> Result<(), StorageError> {
+    let Ok(mut decoded) = bincode::deserialize::<T>(value) else {
+        return Ok(());
+    };
+    if bincode::serialize(&decoded).ok().as_deref() != Some(value.as_slice()) {
+        return Ok(());
+    }
+    if edit(&mut decoded)? {
+        *value =
+            bincode::serialize(&decoded).map_err(|e| StorageError::Serialization(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Translate every location a batch names that compaction has since moved:
+/// records, the records journaled with them, and dedup and blob-ref entries
+/// written whole. Counts adjusted in place create entries at their stated
+/// location only after [`refuse_retired`] in the commit itself.
+fn translate_locations(
+    operations: &mut [BatchOp],
+    relocations: &super::relocation::RelocationTable,
+) -> Result<(), StorageError> {
+    if relocations.is_empty() {
+        return Ok(());
+    }
+    let pair = |volume_id: &mut u32, offset: &mut u64| -> Result<(), StorageError> {
+        match relocations.lookup(*volume_id, *offset) {
+            super::relocation::Relocated::Moved {
+                volume_id: moved_volume,
+                offset: moved_offset,
+            } => {
+                *volume_id = moved_volume;
+                *offset = moved_offset;
+            }
+            super::relocation::Relocated::Gone => {
+                return Err(StorageError::VolumeRetired {
+                    volume_id: *volume_id,
+                    offset: *offset,
+                })
+            }
+            super::relocation::Relocated::Current => {}
+        }
+        Ok(())
+    };
+    for op in operations.iter_mut() {
+        match (op.keyspace, &mut op.action) {
+            (
+                KeyspaceId::Objects | KeyspaceId::Buckets | KeyspaceId::Iam,
+                BatchAction::Put(_, value),
+            ) => {
+                rewrite_exact::<IndexRecord>(value, |record| translate_record(record, relocations))?
+            }
+            (KeyspaceId::Journal, BatchAction::Put(_, value)) => {
+                rewrite_exact::<super::journal::JournalEntry>(value, |entry| {
+                    match &mut entry.event {
+                        super::journal::JournalEventType::ObjectPut { record, .. }
+                        | super::journal::JournalEventType::DeleteMarkerCreated {
+                            record, ..
+                        } => translate_record(record, relocations),
+                        _ => Ok(false),
+                    }
+                })?
+            }
+            (KeyspaceId::Dedup, BatchAction::Put(_, value)) => {
+                rewrite_exact::<DedupEntry>(value, |entry| {
+                    let before = (entry.volume_id, entry.offset);
+                    pair(&mut entry.volume_id, &mut entry.offset)?;
+                    Ok(before != (entry.volume_id, entry.offset))
+                })?
+            }
+            (KeyspaceId::BlobRefs, BatchAction::Put(_, value)) => {
+                rewrite_exact::<BlobRefEntry>(value, |entry| {
+                    let before = (entry.location.volume_id, entry.location.offset);
+                    pair(&mut entry.location.volume_id, &mut entry.location.offset)?;
+                    Ok(before != (entry.location.volume_id, entry.location.offset))
+                })?
+            }
+            (
+                _,
+                BatchAction::IncrementDedupRef {
+                    volume_id, offset, ..
+                },
+            ) => pair(volume_id, offset)?,
+            (
+                _,
+                BatchAction::AdjustBlobRef {
+                    location: Some((volume_id, offset)),
+                    ..
+                },
+            ) => pair(volume_id, offset)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// How an index database is opened.
@@ -363,6 +532,11 @@ pub struct BatchOp {
 /// that data is durable on disk before returning. This matches the fsync-on-commit
 /// behavior of the previous redb backend.
 pub struct IndexDb {
+    #[cfg(test)]
+    commit_pause: std::sync::Mutex<Option<std::sync::Arc<CommitPause>>>,
+    /// Test hook: the next commit fails as fjall fails once it is poisoned.
+    #[cfg(test)]
+    fail_next_commit_poisoned: std::sync::atomic::AtomicBool,
     db: Database,
     /// Main object records: `{bucket}/{key}` or `{bucket}/{key}#{version_id}`.
     objects: Keyspace,
@@ -393,6 +567,67 @@ pub struct IndexDb {
     /// Where [`seal_version_digests`](Self::seal_version_digests) records the
     /// sequence number the digests matched the records at.
     digests_seal: PathBuf,
+    /// Whether this opened index still takes writes; shared with everyone
+    /// who mutates or reports it.
+    write_state: std::sync::Arc<super::index_health::IndexWriteState>,
+    /// Where compaction moved the blobs of the volumes it retired.
+    relocations: std::sync::Arc<super::relocation::RelocationTable>,
+    /// Held shared by every commit that may name a location, exclusively by
+    /// compaction while it publishes new ones ([`RelocationBarrier`]).
+    relocation_gate: std::sync::Arc<tokio::sync::RwLock<()>>,
+}
+
+/// Exclusive hold of an index's relocation gate ([`IndexDb::relocation_barrier`]).
+///
+/// While it is held no other commit that may name a location runs. Compaction
+/// re-reads the current references of a volume under it, commits their new
+/// places through [`commit`](Self::commit) and [`retire`](Self::retire)s the
+/// volume before letting go: a commit that read a location before then
+/// translates it to the new place afterwards.
+pub struct RelocationBarrier<'a> {
+    index: &'a IndexDb,
+    _gate: std::sync::Arc<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
+
+impl RelocationBarrier<'_> {
+    /// Commit the relocation batch inside the barrier, charging its journal
+    /// growth to the compaction budget's metadata part.
+    pub async fn commit(
+        &self,
+        operations: Vec<BatchOp>,
+        budget: &mut super::write_admission::CompactionBudget,
+    ) -> Result<(), StorageError> {
+        let mut permit = budget.take_metadata();
+        if let Some(permit) = &mut permit {
+            let needed = self.index.wal_upper_bound(&operations)?;
+            if needed > permit.bytes() {
+                permit.grow(needed - permit.bytes())?;
+            }
+        }
+        self.index
+            .commit_gated(operations, None, permit, Some(Box::new(self._gate.clone())))
+            .await
+    }
+
+    /// Retire `volume_id`: every later commit or read of one of its locations
+    /// names the blob's new place from `moved` (old offset → new location),
+    /// and a location not in it is refused.
+    pub fn retire(&self, volume_id: u32, moved: std::collections::HashMap<u64, (u32, u64)>) {
+        self.index.relocations.retire(volume_id, moved, Instant::now());
+    }
+
+    /// Put a retired volume back in use: compaction found a reference it
+    /// cannot move and keeps the source. Its copies stay as dead data.
+    pub fn restore(&self, volume_id: u32) {
+        self.index.relocations.restore(volume_id);
+    }
+}
+
+#[cfg(test)]
+struct CommitPause {
+    entered: tokio::sync::Notify,
+    release: std::sync::Barrier,
+    finished: tokio::sync::Notify,
 }
 
 /// The digest changes of a batch, one per digest key, from the last operation
@@ -464,7 +699,7 @@ impl IndexDb {
     /// Used by automatic crash recovery to detect a freshly created (empty)
     /// metadata database that may need to be rebuilt from volume files.
     pub fn is_objects_empty(&self) -> Result<bool, StorageError> {
-        self.objects.is_empty().map_err(|e| StorageError::Database(e.to_string()))
+        self.objects.is_empty().map_err(db_error)
     }
 
     /// Whether the index holds no record at all: no object, version list,
@@ -472,7 +707,7 @@ impl IndexDb {
     /// still holds its buckets and, with a root configured, its IAM state.
     pub fn has_no_records(&self) -> Result<bool, StorageError> {
         for keyspace in [&self.objects, &self.versions, &self.buckets, &self.iam] {
-            if !keyspace.is_empty().map_err(|e| StorageError::Database(e.to_string()))? {
+            if !keyspace.is_empty().map_err(db_error)? {
                 return Ok(false);
             }
         }
@@ -486,9 +721,112 @@ impl IndexDb {
     /// grow unbounded. This also allows fjall's internal LSM compaction to
     /// reclaim tombstone space sooner.
     pub fn persist(&self) -> Result<(), StorageError> {
-        self.db
-            .persist(PersistMode::SyncAll)
-            .map_err(|e| StorageError::Database(e.to_string()))
+        self.write_checked(|| self.db.persist(PersistMode::SyncAll).map_err(db_error))
+    }
+
+    /// Whether this opened index still takes writes; shared with the engine,
+    /// the compactor and every layer that reports or refuses mutations.
+    pub fn write_state(&self) -> &std::sync::Arc<super::index_health::IndexWriteState> {
+        &self.write_state
+    }
+
+    /// Execute an index mutation in its I/O owner, including direct keyspace
+    /// operations. The first I/O error can already have poisoned fjall; expose
+    /// that fact immediately rather than waiting for the next request.
+    pub(crate) fn write_checked<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        self.write_state.begin_mutation()?;
+        let result = action();
+        settle_write(&self.db, &self.write_state, &result);
+        if result.is_err() && self.write_state.is_poisoned() {
+            Err(StorageError::IndexPoisoned)
+        } else {
+            result
+        }
+    }
+
+    /// Keep both the latch check and the error probe inside the worker even
+    /// when its awaiting caller is cancelled.
+    async fn spawn_mutation<T: Send + 'static>(
+        &self,
+        action: impl FnOnce() -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        self.write_state.check()?;
+        let db = self.db.clone();
+        let state = self.write_state.clone();
+        let gate = self.relocation_gate.clone().read_owned().await;
+        task::spawn_blocking(move || {
+            let _gate = gate;
+            state.begin_mutation()?;
+            let result = action();
+            settle_write(&db, &state, &result);
+            if result.is_err() && state.is_poisoned() {
+                Err(StorageError::IndexPoisoned)
+            } else {
+                result
+            }
+        })
+        .await
+        .map_err(|e| StorageError::Database(e.to_string()))?
+    }
+
+    /// Where compaction moved the blobs of the volumes it retired; readers
+    /// open a moved blob at its new place.
+    pub fn relocations(&self) -> &std::sync::Arc<super::relocation::RelocationTable> {
+        &self.relocations
+    }
+
+    /// Ask fjall whether it poisoned the database — also after a failure of
+    /// a background flush or of a write that bypassed this index's own
+    /// methods — and latch the answer. A buffered persist writes nothing a
+    /// commit has not already handed to the journal and is refused by fjall
+    /// once the database is poisoned. Returns whether the index is poisoned.
+    pub async fn probe_write_state(&self) -> bool {
+        if self.write_state.is_poisoned() {
+            return true;
+        }
+        let db = self.db.clone();
+        let state = self.write_state.clone();
+        let _ = task::spawn_blocking(move || {
+            if matches!(db.persist(PersistMode::Buffer), Err(fjall::Error::Poisoned)) {
+                state.mark_poisoned();
+            }
+        })
+        .await;
+        self.write_state.is_poisoned()
+    }
+
+    /// Probe background poisoning in a blocking I/O owner. The monitor fences
+    /// this call against shutdown so the probe cannot pin an index after its
+    /// application's storage has been dropped.
+    pub fn probe_write_state_blocking(&self) -> bool {
+        if !self.write_state.is_poisoned()
+            && matches!(
+                self.db.persist(PersistMode::Buffer),
+                Err(fjall::Error::Poisoned)
+            )
+        {
+            self.write_state.mark_poisoned();
+        }
+        self.write_state.is_poisoned()
+    }
+
+    /// Exclusive hold of the relocation gate: no commit that may name a
+    /// location runs while compaction re-reads the references of a volume,
+    /// publishes their new places and retires the volume.
+    pub async fn relocation_barrier(&self) -> RelocationBarrier<'_> {
+        RelocationBarrier {
+            index: self,
+            _gate: std::sync::Arc::new(self.relocation_gate.clone().write_owned().await),
+        }
+    }
+
+    /// Test hook: the next commit fails the way fjall fails once poisoned.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit_poisoned(&self) {
+        self.fail_next_commit_poisoned.store(true, Ordering::SeqCst);
     }
 
     /// Counts objects with `file_id == u32::MAX` (inline objects) by iterating
@@ -504,8 +842,7 @@ impl IndexDb {
         task::spawn_blocking(move || {
             let mut count = 0u64;
             for guard in objects.iter() {
-                let (_key_bytes, value_bytes) =
-                    guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                let (_key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
                 let record: IndexRecord = bincode::deserialize(&value_bytes)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?;
                 if record.file_id == u32::MAX && !record.is_delete_marker {
@@ -530,7 +867,7 @@ impl IndexDb {
     /// [`MetadataJournal::compact`](super::MetadataJournal::compact) with an explicit sequence instead.
     pub fn compact_journal_all(&self) -> Result<u64, StorageError> {
         let approx_count = self.journal.approximate_len() as u64;
-        self.journal.clear().map_err(|e| StorageError::Database(e.to_string()))?;
+        self.write_checked(|| self.journal.clear().map_err(db_error))?;
         Ok(approx_count)
     }
 }
@@ -562,16 +899,13 @@ impl IndexDb {
             std::fs::create_dir_all(parent).map_err(StorageError::Io)?;
         }
 
-        let db = Database::builder(db_path)
-            .open()
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let db = Database::builder(db_path).open().map_err(db_error)?;
         // Neither the keyspaces nor the legacy one they migrate from: this
         // open creates the index
         let created = !db.keyspace_exists("objects") && !db.keyspace_exists("index");
 
         let open_ks = |name: &str| -> Result<Keyspace, StorageError> {
-            db.keyspace(name, KeyspaceCreateOptions::default)
-                .map_err(|e| StorageError::Database(e.to_string()))
+            db.keyspace(name, KeyspaceCreateOptions::default).map_err(db_error)
         };
 
         let objects = open_ks("objects")?;
@@ -644,6 +978,10 @@ impl IndexDb {
         // bootstrap may already have created the persistent node identity.
 
         Ok(Self {
+            #[cfg(test)]
+            commit_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_commit_poisoned: std::sync::atomic::AtomicBool::new(false),
             db,
             objects,
             versions,
@@ -658,6 +996,9 @@ impl IndexDb {
             digest_keyspaces,
             digests_opening,
             digests_seal,
+            write_state: Default::default(),
+            relocations: Default::default(),
+            relocation_gate: Default::default(),
         })
     }
 
@@ -673,21 +1014,23 @@ impl IndexDb {
     /// rebuilds the digests and forgets its history guarantees unless an
     /// earlier readable seal still matches the index.
     pub fn seal_version_digests(&self) -> Result<(), StorageError> {
-        if self.digest_keyspaces.is_none() {
-            return Ok(());
-        }
-        // Capture before syncing: a concurrent write may make the seal old,
-        // but it must never attest to a sequence not yet persisted. The
-        // server calls this only after its writers have stopped.
-        let seqno = self.db.seqno();
-        self.db.persist(PersistMode::SyncAll).map_err(db_error)?;
-        let tmp = self.digests_seal.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp).map_err(StorageError::Io)?;
-        write!(file, "{seqno}").map_err(StorageError::Io)?;
-        file.sync_all().map_err(StorageError::Io)?;
-        drop(file);
-        std::fs::rename(&tmp, &self.digests_seal).map_err(StorageError::Io)?;
-        Ok(())
+        self.write_checked(|| {
+            if self.digest_keyspaces.is_none() {
+                return Ok(());
+            }
+            // Capture before syncing: a concurrent write may make the seal old,
+            // but it must never attest to a sequence not yet persisted. The
+            // server calls this only after its writers have stopped.
+            let seqno = self.db.seqno();
+            self.db.persist(PersistMode::SyncAll).map_err(db_error)?;
+            let tmp = self.digests_seal.with_extension("tmp");
+            let mut file = std::fs::File::create(&tmp).map_err(StorageError::Io)?;
+            write!(file, "{seqno}").map_err(StorageError::Io)?;
+            file.sync_all().map_err(StorageError::Io)?;
+            drop(file);
+            std::fs::rename(&tmp, &self.digests_seal).map_err(StorageError::Io)?;
+            Ok(())
+        })
     }
 
     /// Keeps the stored digests when they are of the current layout and were
@@ -868,8 +1211,7 @@ impl IndexDb {
         let mut batch = db.batch();
 
         for guard in legacy.iter() {
-            let (key_bytes, value_bytes) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
             let key_str = std::str::from_utf8(&key_bytes)
                 .map_err(|e| StorageError::Database(e.to_string()))?;
@@ -886,9 +1228,8 @@ impl IndexDb {
             }
         }
 
-        batch.commit().map_err(|e| StorageError::Database(e.to_string()))?;
-        db.persist(PersistMode::SyncAll)
-            .map_err(|e| StorageError::Database(e.to_string()))?;
+        batch.commit().map_err(db_error)?;
+        db.persist(PersistMode::SyncAll).map_err(db_error)?;
 
         Ok(())
     }
@@ -963,31 +1304,64 @@ impl IndexDb {
     /// * `key` - Object key (may contain legacy prefixes like `__s4_versions_`)
     /// * `record` - Index record to store
     pub async fn put(&self, key: &str, record: &IndexRecord) -> Result<(), StorageError> {
+        self.write_state.check()?;
+        let gate = self.relocation_gate.clone().read_owned().await;
+        let mut record = record.clone();
+        translate_record(&mut record, &self.relocations)?;
         let (ks_id, stripped) = self.route_key_id(key);
         let db = self.db.clone();
         let ks = self.keyspace_for(ks_id).clone();
         let digests = self.digests_for(ks_id);
         let stripped = stripped.to_string();
         let record_bytes =
-            bincode::serialize(record).map_err(|e| StorageError::Serialization(e.to_string()))?;
+            bincode::serialize(&record).map_err(|e| StorageError::Serialization(e.to_string()))?;
+        let (probe, state) = (self.db.clone(), self.write_state.clone());
 
         task::spawn_blocking(move || {
-            match digests {
-                Some((source, digests)) => {
-                    let mut batch = db.batch();
-                    if let Some(change) =
-                        digest_change(source, stripped.as_bytes(), Some(&record_bytes))?
-                    {
-                        apply_digest_change(&mut batch, &digests, change);
+            let _gate = gate;
+            let result = (|| {
+                state.begin_mutation()?;
+                match digests {
+                    Some((source, digests)) => {
+                        let mut batch = db.batch();
+                        if let Some(change) =
+                            digest_change(source, stripped.as_bytes(), Some(&record_bytes))?
+                        {
+                            apply_digest_change(&mut batch, &digests, change);
+                        }
+                        batch.insert(&ks, stripped.as_bytes(), &record_bytes[..]);
+                        batch.commit().map_err(db_error)?;
                     }
-                    batch.insert(&ks, stripped.as_bytes(), &record_bytes[..]);
-                    batch.commit().map_err(db_error)?;
+                    None => ks.insert(&stripped, &record_bytes[..]).map_err(db_error)?,
                 }
-                None => ks.insert(&stripped, &record_bytes[..]).map_err(db_error)?,
+                db.persist(PersistMode::SyncAll).map_err(db_error)?;
+                Ok::<(), StorageError>(())
+            })();
+            settle_write(&probe, &state, &result);
+            if result.is_err() && state.is_poisoned() {
+                Err(StorageError::IndexPoisoned)
+            } else {
+                result
             }
-            db.persist(PersistMode::SyncAll)
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-            Ok::<(), StorageError>(())
+        })
+        .await
+        .map_err(|e| StorageError::Database(e.to_string()))?
+    }
+
+    /// The record stored under `stripped_key` in `keyspace`, as
+    /// [`scan_objects_by_volume`](Self::scan_objects_by_volume) names it.
+    pub async fn get_in(
+        &self,
+        keyspace: KeyspaceId,
+        stripped_key: &str,
+    ) -> Result<Option<IndexRecord>, StorageError> {
+        let ks = self.keyspace_for(keyspace).clone();
+        let key = stripped_key.to_string();
+        task::spawn_blocking(move || match ks.get(&key).map_err(db_error)? {
+            Some(value) => bincode::deserialize(&value)
+                .map(Some)
+                .map_err(|e| StorageError::Serialization(e.to_string())),
+            None => Ok(None),
         })
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1006,7 +1380,7 @@ impl IndexDb {
                 Ok(Some(record))
             }
             Ok(None) => Ok(None),
-            Err(e) => Err(StorageError::Database(e.to_string())),
+            Err(e) => Err(db_error(e)),
         })
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1014,27 +1388,37 @@ impl IndexDb {
 
     /// Deletes an index record, routing to the correct keyspace by key prefix.
     pub async fn delete(&self, key: &str) -> Result<(), StorageError> {
+        self.write_state.check()?;
         let (ks_id, stripped) = self.route_key_id(key);
         let db = self.db.clone();
         let ks = self.keyspace_for(ks_id).clone();
         let digests = self.digests_for(ks_id);
         let stripped = stripped.to_string();
+        let (probe, state) = (self.db.clone(), self.write_state.clone());
 
         task::spawn_blocking(move || {
-            match digests {
-                Some((source, digests)) => {
-                    let mut batch = db.batch();
-                    if let Some(change) = digest_change(source, stripped.as_bytes(), None)? {
-                        apply_digest_change(&mut batch, &digests, change);
+            let result = (|| {
+                state.begin_mutation()?;
+                match digests {
+                    Some((source, digests)) => {
+                        let mut batch = db.batch();
+                        if let Some(change) = digest_change(source, stripped.as_bytes(), None)? {
+                            apply_digest_change(&mut batch, &digests, change);
+                        }
+                        batch.remove(&ks, stripped.as_bytes());
+                        batch.commit().map_err(db_error)?;
                     }
-                    batch.remove(&ks, stripped.as_bytes());
-                    batch.commit().map_err(db_error)?;
+                    None => ks.remove(&stripped).map_err(db_error)?,
                 }
-                None => ks.remove(&stripped).map_err(db_error)?,
+                db.persist(PersistMode::SyncAll).map_err(db_error)?;
+                Ok::<(), StorageError>(())
+            })();
+            settle_write(&probe, &state, &result);
+            if result.is_err() && state.is_poisoned() {
+                Err(StorageError::IndexPoisoned)
+            } else {
+                result
             }
-            db.persist(PersistMode::SyncAll)
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-            Ok::<(), StorageError>(())
         })
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1118,8 +1502,7 @@ impl IndexDb {
             };
 
             for guard in iter {
-                let (key_bytes, value_bytes) =
-                    guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                 // A range scan runs past the prefix; the keys under it end here
                 if !key_bytes.starts_with(stripped_prefix.as_bytes()) {
@@ -1179,7 +1562,53 @@ impl IndexDb {
     /// The batch is committed with `PersistMode::SyncAll` to guarantee that all
     /// data is durable on disk before this method returns.
     pub async fn batch_write(&self, operations: Vec<BatchOp>) -> Result<(), StorageError> {
-        self.commit(operations, None).await
+        self.commit(operations, None, None).await
+    }
+
+    /// Immediate WAL upper bound, including derived version-digest entries.
+    pub fn wal_upper_bound(&self, operations: &[BatchOp]) -> Result<u64, StorageError> {
+        use super::write_admission::{add_bytes, batch_wal_upper_bound};
+        let mut bytes = batch_wal_upper_bound(operations)?;
+        if self.digest_keyspaces.is_some() {
+            for (key, value) in batch_digest_changes(operations)? {
+                let action = match value {
+                    Some(value) => BatchAction::Put(key, value),
+                    None => BatchAction::Delete(key),
+                };
+                let extra = batch_wal_upper_bound(&[BatchOp {
+                    keyspace: KeyspaceId::Objects,
+                    action,
+                }])?;
+                bytes = add_bytes(bytes, extra.saturating_sub(26))?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Commit a batch of compaction's own bookkeeping (purged entries),
+    /// charging its journal growth to the budget's metadata part.
+    pub async fn batch_write_budgeted(
+        &self,
+        operations: Vec<BatchOp>,
+        budget: &mut super::write_admission::CompactionBudget,
+    ) -> Result<(), StorageError> {
+        self.batch_write_admitted(operations, budget.take_metadata()).await
+    }
+
+    /// The allocation is moved into the blocking worker, so cancellation of
+    /// its awaiting future cannot release bytes while the commit is still running.
+    pub(crate) async fn batch_write_admitted(
+        &self,
+        operations: Vec<BatchOp>,
+        mut permit: Option<super::write_admission::IoPermit>,
+    ) -> Result<(), StorageError> {
+        if let Some(permit) = &mut permit {
+            let needed = self.wal_upper_bound(&operations)?;
+            if needed > permit.bytes() {
+                permit.grow(needed - permit.bytes())?;
+            }
+        }
+        self.commit(operations, None, permit).await
     }
 
     /// Commits `operations` — the removal of tombstones tombstone GC found
@@ -1197,7 +1626,32 @@ impl IndexDb {
         operations: Vec<BatchOp>,
         purged_up_to: TombstoneHorizon,
     ) -> Result<(), StorageError> {
-        self.commit(operations, Some(purged_up_to)).await
+        self.commit(operations, Some(purged_up_to), None).await
+    }
+
+    /// WAL growth of GC, including its atomically raised cluster-meta horizon.
+    pub(crate) fn purge_wal_upper_bound(
+        &self,
+        ops: &[BatchOp],
+        horizon: TombstoneHorizon,
+    ) -> Result<u64, StorageError> {
+        let extra = super::write_admission::batch_wal_upper_bound(&[BatchOp {
+            keyspace: KeyspaceId::Objects,
+            action: BatchAction::Put(
+                TOMBSTONE_PURGE_HORIZON_KEY.to_vec(),
+                horizon.encode().to_vec(),
+            ),
+        }])?;
+        super::write_admission::add_bytes(self.wal_upper_bound(ops)?, extra)
+    }
+
+    pub(crate) async fn purge_tombstones_admitted(
+        &self,
+        ops: Vec<BatchOp>,
+        horizon: TombstoneHorizon,
+        permit: Option<super::write_admission::IoPermit>,
+    ) -> Result<(), StorageError> {
+        self.commit(ops, Some(horizon), permit).await
     }
 
     /// The tombstone purge horizon: the newest HLC of a tombstone tombstone
@@ -1215,14 +1669,35 @@ impl IndexDb {
                 .transpose()
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     async fn commit(
         &self,
         operations: Vec<BatchOp>,
         purge_horizon: Option<TombstoneHorizon>,
+        permit: Option<super::write_admission::IoPermit>,
     ) -> Result<(), StorageError> {
+        self.write_state.check()?;
+        if operations.is_empty() {
+            return Ok(());
+        }
+        let gate = self.relocation_gate.clone().read_owned().await;
+        self.commit_gated(operations, purge_horizon, permit, Some(Box::new(gate))).await
+    }
+
+    /// The commit itself. `gate` is the shared relocation gate, moved into the
+    /// blocking worker so that a cancelled caller cannot let compaction publish
+    /// while this batch is still being applied; `None` only under the
+    /// exclusive [`RelocationBarrier`].
+    async fn commit_gated(
+        &self,
+        mut operations: Vec<BatchOp>,
+        purge_horizon: Option<TombstoneHorizon>,
+        mut permit: Option<super::write_admission::IoPermit>,
+        gate: Option<Box<dyn Send>>,
+    ) -> Result<(), StorageError> {
+        self.write_state.check()?;
         if operations.is_empty() {
             return Ok(());
         }
@@ -1243,214 +1718,274 @@ impl IndexDb {
         let blob_refs = self.blob_refs.clone();
         let rmw_lock = self.rmw_lock.clone();
         let digests = self.digest_keyspaces.as_ref().map(|keyspaces| keyspaces.digests.clone());
+        let write_state = self.write_state.clone();
+        let relocations = self.relocations.clone();
+        let probe = self.db.clone();
 
+        #[cfg(test)]
+        let pause = self.commit_pause.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(test)]
+        let fail_poisoned = self.fail_next_commit_poisoned.swap(false, Ordering::SeqCst);
         task::spawn_blocking(move || {
-            // Raising the purge horizon reads the stored one first.
-            let has_rmw =
-                purge_meta.is_some() || operations.iter().any(|op| op.action.reads_before_write());
-
-            // The digest changes depend on the operations alone: worked out
-            // before the lock, they keep its critical section as short as it
-            // was without digests.
-            let digest_changes = match &digests {
-                Some(digests) => Some((digests, batch_digest_changes(&operations)?)),
-                None => None,
-            };
-
-            let rmw_guard = if has_rmw {
-                Some(rmw_lock.lock().unwrap_or_else(|e| e.into_inner()))
-            } else {
-                None
-            };
-
-            let mut batch = db.batch();
-
-            let ks_for = |id: KeyspaceId| -> &Keyspace {
-                match id {
-                    KeyspaceId::Objects => &objects,
-                    KeyspaceId::Versions => &versions,
-                    KeyspaceId::Buckets => &buckets,
-                    KeyspaceId::Iam => &iam,
-                    KeyspaceId::Dedup => &dedup,
-                    KeyspaceId::Journal => &journal,
-                    KeyspaceId::MultipartSessions => &multipart_sessions,
-                    KeyspaceId::MultipartParts => &multipart_parts,
-                    KeyspaceId::BlobRefs => &blob_refs,
+            let _gate = gate;
+            let result = (|| {
+                write_state.begin_mutation()?;
+                // A location read before compaction published new ones names
+                // the blob's new place, or is refused if that place is unknown.
+                translate_locations(&mut operations, &relocations)?;
+                #[cfg(test)]
+                if fail_poisoned {
+                    return Err(db_error(fjall::Error::Poisoned));
                 }
-            };
+                // Raising the purge horizon reads the stored one first.
+                let has_rmw = purge_meta.is_some()
+                    || operations.iter().any(|op| op.action.reads_before_write());
 
-            // The reference counts this batch changes, as they stand after
-            // each of its actions: an action reads what the actions before it
-            // in the same batch left, not the value from before the batch,
-            // so two changes of one count both count. Written once at the end.
-            let mut counts = PendingCounts::default();
+                // The digest changes depend on the operations alone: worked out
+                // before the lock, they keep its critical section as short as it
+                // was without digests.
+                let digest_changes = match &digests {
+                    Some(digests) => Some((digests, batch_digest_changes(&operations)?)),
+                    None => None,
+                };
 
-            for op in &operations {
-                match &op.action {
-                    BatchAction::Put(key, value) => match op.keyspace {
-                        KeyspaceId::Dedup | KeyspaceId::BlobRefs => {
-                            counts.set(op.keyspace, key, Some(value.clone()));
+                let rmw_guard = if has_rmw {
+                    Some(rmw_lock.lock().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    None
+                };
+
+                let mut batch = db.batch();
+
+                let ks_for = |id: KeyspaceId| -> &Keyspace {
+                    match id {
+                        KeyspaceId::Objects => &objects,
+                        KeyspaceId::Versions => &versions,
+                        KeyspaceId::Buckets => &buckets,
+                        KeyspaceId::Iam => &iam,
+                        KeyspaceId::Dedup => &dedup,
+                        KeyspaceId::Journal => &journal,
+                        KeyspaceId::MultipartSessions => &multipart_sessions,
+                        KeyspaceId::MultipartParts => &multipart_parts,
+                        KeyspaceId::BlobRefs => &blob_refs,
+                    }
+                };
+
+                // The reference counts this batch changes, as they stand after
+                // each of its actions: an action reads what the actions before it
+                // in the same batch left, not the value from before the batch,
+                // so two changes of one count both count. Written once at the end.
+                let mut counts = PendingCounts::default();
+
+                for op in &operations {
+                    match &op.action {
+                        BatchAction::Put(key, value) => match op.keyspace {
+                            KeyspaceId::Dedup | KeyspaceId::BlobRefs => {
+                                counts.set(op.keyspace, key, Some(value.clone()));
+                            }
+                            _ => batch.insert(ks_for(op.keyspace), &key[..], &value[..]),
+                        },
+                        BatchAction::Delete(key) => match op.keyspace {
+                            KeyspaceId::Dedup | KeyspaceId::BlobRefs => {
+                                counts.set(op.keyspace, key, None);
+                            }
+                            _ => batch.remove(ks_for(op.keyspace), &key[..]),
+                        },
+                        BatchAction::IncrementDedupRef {
+                            key,
+                            volume_id,
+                            offset,
+                        } => {
+                            let created_at = || refuse_retired(&relocations, *volume_id, *offset);
+                            let new_entry = match counts.get(KeyspaceId::Dedup, &dedup, key)? {
+                                Some(bytes) => {
+                                    let mut entry: DedupEntry = bincode::deserialize(&bytes)
+                                        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                                    entry.ref_count += 1;
+                                    // An entry that names no copy is one whose blob
+                                    // a read found damaged (`make_quarantine_op`).
+                                    // The bytes this write just put down are the
+                                    // healthy copy of that content, so the entry
+                                    // takes them: without this it would name
+                                    // nothing forever, and the compactor decides
+                                    // what is live by what the entries name.
+                                    if entry.volume_id
+                                        == crate::storage::dedup::NO_LOCATION_VOLUME_ID
+                                        && *volume_id
+                                            != crate::storage::dedup::NO_LOCATION_VOLUME_ID
+                                    {
+                                        created_at()?;
+                                        entry.volume_id = *volume_id;
+                                        entry.offset = *offset;
+                                    }
+                                    entry
+                                }
+                                None => {
+                                    created_at()?;
+                                    DedupEntry {
+                                        volume_id: *volume_id,
+                                        offset: *offset,
+                                        ref_count: 1,
+                                    }
+                                }
+                            };
+                            let value = bincode::serialize(&new_entry)
+                                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                            counts.set(KeyspaceId::Dedup, key, Some(value));
                         }
-                        _ => batch.insert(ks_for(op.keyspace), &key[..], &value[..]),
-                    },
-                    BatchAction::Delete(key) => match op.keyspace {
-                        KeyspaceId::Dedup | KeyspaceId::BlobRefs => {
-                            counts.set(op.keyspace, key, None);
-                        }
-                        _ => batch.remove(ks_for(op.keyspace), &key[..]),
-                    },
-                    BatchAction::IncrementDedupRef {
-                        key,
-                        volume_id,
-                        offset,
-                    } => {
-                        let new_entry = match counts.get(KeyspaceId::Dedup, &dedup, key)? {
-                            Some(bytes) => {
+                        BatchAction::DecrementDedupRef { key } => {
+                            if let Some(bytes) = counts.get(KeyspaceId::Dedup, &dedup, key)? {
                                 let mut entry: DedupEntry = bincode::deserialize(&bytes)
                                     .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                                entry.ref_count += 1;
-                                // An entry that names no copy is one whose blob
-                                // a read found damaged (`make_quarantine_op`).
-                                // The bytes this write just put down are the
-                                // healthy copy of that content, so the entry
-                                // takes them: without this it would name
-                                // nothing forever, and the compactor decides
-                                // what is live by what the entries name.
-                                if entry.volume_id == crate::storage::dedup::NO_LOCATION_VOLUME_ID
-                                    && *volume_id != crate::storage::dedup::NO_LOCATION_VOLUME_ID
-                                {
-                                    entry.volume_id = *volume_id;
-                                    entry.offset = *offset;
+                                if entry.ref_count <= 1 {
+                                    counts.set(KeyspaceId::Dedup, key, None);
+                                } else {
+                                    entry.ref_count -= 1;
+                                    let value = bincode::serialize(&entry)
+                                        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                                    counts.set(KeyspaceId::Dedup, key, Some(value));
                                 }
-                                entry
                             }
-                            None => DedupEntry {
-                                volume_id: *volume_id,
-                                offset: *offset,
-                                ref_count: 1,
-                            },
-                        };
-                        let value = bincode::serialize(&new_entry)
-                            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                        counts.set(KeyspaceId::Dedup, key, Some(value));
-                    }
-                    BatchAction::DecrementDedupRef { key } => {
-                        if let Some(bytes) = counts.get(KeyspaceId::Dedup, &dedup, key)? {
-                            let mut entry: DedupEntry = bincode::deserialize(&bytes)
-                                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                            if entry.ref_count <= 1 {
-                                counts.set(KeyspaceId::Dedup, key, None);
-                            } else {
-                                entry.ref_count -= 1;
+                        }
+                        BatchAction::UpdateDedupLocation {
+                            key,
+                            new_volume_id,
+                            new_offset,
+                        } => {
+                            if let Some(bytes) = counts.get(KeyspaceId::Dedup, &dedup, key)? {
+                                let mut entry: DedupEntry = bincode::deserialize(&bytes)
+                                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                                entry.volume_id = *new_volume_id;
+                                entry.offset = *new_offset;
                                 let value = bincode::serialize(&entry)
                                     .map_err(|e| StorageError::Serialization(e.to_string()))?;
                                 counts.set(KeyspaceId::Dedup, key, Some(value));
                             }
                         }
-                    }
-                    BatchAction::UpdateDedupLocation {
-                        key,
-                        new_volume_id,
-                        new_offset,
-                    } => {
-                        if let Some(bytes) = counts.get(KeyspaceId::Dedup, &dedup, key)? {
-                            let mut entry: DedupEntry = bincode::deserialize(&bytes)
-                                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                            entry.volume_id = *new_volume_id;
-                            entry.offset = *new_offset;
-                            let value = bincode::serialize(&entry)
-                                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                            counts.set(KeyspaceId::Dedup, key, Some(value));
-                        }
-                    }
-                    BatchAction::AdjustBlobRef {
-                        blob_id,
-                        committed,
-                        staged,
-                        location,
-                    } => {
-                        let entry = match counts.get(KeyspaceId::BlobRefs, &blob_refs, blob_id)? {
-                            Some(bytes) => Some(
-                                bincode::deserialize::<BlobRefEntry>(&bytes)
-                                    .map_err(|e| StorageError::Serialization(e.to_string()))?,
-                            ),
-                            None => location.map(|(volume_id, offset)| BlobRefEntry {
-                                location: BlobLocation { volume_id, offset },
-                                ref_count_committed: 0,
-                                ref_count_staged: 0,
-                            }),
-                        };
-                        let Some(mut entry) = entry else {
-                            if *committed > 0 || *staged > 0 {
-                                return Err(StorageError::BlobRefNotFound {
-                                    blob_id: hex_id(blob_id),
-                                });
-                            }
-                            continue;
-                        };
-                        entry.ref_count_committed = adjust(entry.ref_count_committed, *committed);
-                        entry.ref_count_staged = adjust(entry.ref_count_staged, *staged);
-                        let value = bincode::serialize(&entry)
-                            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                        counts.set(KeyspaceId::BlobRefs, blob_id, Some(value));
-                    }
-                    BatchAction::RelocateBlobRef {
-                        blob_id,
-                        volume_id,
-                        offset,
-                    } => {
-                        if let Some(bytes) =
-                            counts.get(KeyspaceId::BlobRefs, &blob_refs, blob_id)?
-                        {
-                            let mut entry: BlobRefEntry = bincode::deserialize(&bytes)
-                                .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                            entry.location = BlobLocation {
-                                volume_id: *volume_id,
-                                offset: *offset,
+                        BatchAction::AdjustBlobRef {
+                            blob_id,
+                            committed,
+                            staged,
+                            location,
+                        } => {
+                            let entry =
+                                match counts.get(KeyspaceId::BlobRefs, &blob_refs, blob_id)? {
+                                    Some(bytes) => {
+                                        Some(bincode::deserialize::<BlobRefEntry>(&bytes).map_err(
+                                            |e| StorageError::Serialization(e.to_string()),
+                                        )?)
+                                    }
+                                    None => match location {
+                                        Some((volume_id, offset)) => {
+                                            refuse_retired(&relocations, *volume_id, *offset)?;
+                                            Some(BlobRefEntry {
+                                                location: BlobLocation {
+                                                    volume_id: *volume_id,
+                                                    offset: *offset,
+                                                },
+                                                ref_count_committed: 0,
+                                                ref_count_staged: 0,
+                                            })
+                                        }
+                                        None => None,
+                                    },
+                                };
+                            let Some(mut entry) = entry else {
+                                if *committed > 0 || *staged > 0 {
+                                    return Err(StorageError::BlobRefNotFound {
+                                        blob_id: hex_id(blob_id),
+                                    });
+                                }
+                                continue;
                             };
+                            entry.ref_count_committed =
+                                adjust(entry.ref_count_committed, *committed);
+                            entry.ref_count_staged = adjust(entry.ref_count_staged, *staged);
                             let value = bincode::serialize(&entry)
                                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
                             counts.set(KeyspaceId::BlobRefs, blob_id, Some(value));
                         }
+                        BatchAction::RelocateBlobRef {
+                            blob_id,
+                            volume_id,
+                            offset,
+                        } => {
+                            if let Some(bytes) =
+                                counts.get(KeyspaceId::BlobRefs, &blob_refs, blob_id)?
+                            {
+                                let mut entry: BlobRefEntry = bincode::deserialize(&bytes)
+                                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                                entry.location = BlobLocation {
+                                    volume_id: *volume_id,
+                                    offset: *offset,
+                                };
+                                let value = bincode::serialize(&entry)
+                                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                                counts.set(KeyspaceId::BlobRefs, blob_id, Some(value));
+                            }
+                        }
                     }
                 }
-            }
 
-            for ((id, key), value) in counts.values {
-                match value {
-                    Some(value) => batch.insert(ks_for(id), &key[..], &value[..]),
-                    None => batch.remove(ks_for(id), &key[..]),
+                for ((id, key), value) in counts.values {
+                    match value {
+                        Some(value) => batch.insert(ks_for(id), &key[..], &value[..]),
+                        None => batch.remove(ks_for(id), &key[..]),
+                    }
                 }
-            }
 
-            if let Some((digests, changes)) = digest_changes {
-                for change in changes {
-                    apply_digest_change(&mut batch, digests, change);
+                if let Some((digests, changes)) = digest_changes {
+                    for change in changes {
+                        apply_digest_change(&mut batch, digests, change);
+                    }
                 }
+
+                if let Some((meta, horizon)) = &purge_meta {
+                    let stored = meta
+                        .get(TOMBSTONE_PURGE_HORIZON_KEY)
+                        .map_err(db_error)?
+                        .map(|value| TombstoneHorizon::decode(&value))
+                        .transpose()?;
+                    let raised = stored.map_or(*horizon, |stored| stored.max(*horizon));
+                    batch.insert(meta, TOMBSTONE_PURGE_HORIZON_KEY, raised.encode());
+                }
+
+                if let Some(permit) = &mut permit {
+                    permit.start();
+                }
+                write_state.check()?;
+                batch.commit().map_err(db_error)?;
+                // The next batch that reads these counts may go on: it reads them
+                // committed. fjall keeps one journal for the whole database and
+                // appends batches in seqno order, so the fsync below — or the
+                // next batch's, whichever comes first — makes this batch durable
+                // before any batch that read it. This batch still answers only
+                // after its fsync.
+                #[cfg(test)]
+                if let Some(pause) = &pause {
+                    pause.entered.notify_one();
+                    pause.release.wait();
+                }
+                drop(rmw_guard);
+                db.persist(PersistMode::SyncAll).map_err(db_error)?;
+
+                if let Some(permit) = permit {
+                    permit.complete();
+                }
+
+                #[cfg(test)]
+                if let Some(pause) = pause {
+                    pause.finished.notify_one();
+                }
+
+                Ok::<(), StorageError>(())
+            })();
+            settle_write(&probe, &write_state, &result);
+            if result.is_err() && write_state.is_poisoned() {
+                Err(StorageError::IndexPoisoned)
+            } else {
+                result
             }
-
-            if let Some((meta, horizon)) = &purge_meta {
-                let stored = meta
-                    .get(TOMBSTONE_PURGE_HORIZON_KEY)
-                    .map_err(db_error)?
-                    .map(|value| TombstoneHorizon::decode(&value))
-                    .transpose()?;
-                let raised = stored.map_or(*horizon, |stored| stored.max(*horizon));
-                batch.insert(meta, TOMBSTONE_PURGE_HORIZON_KEY, raised.encode());
-            }
-
-            batch.commit().map_err(|e| StorageError::Database(e.to_string()))?;
-            // The next batch that reads these counts may go on: it reads them
-            // committed. fjall keeps one journal for the whole database and
-            // appends batches in seqno order, so the fsync below — or the
-            // next batch's, whichever comes first — makes this batch durable
-            // before any batch that read it. This batch still answers only
-            // after its fsync.
-            drop(rmw_guard);
-            db.persist(PersistMode::SyncAll)
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-
-            Ok::<(), StorageError>(())
         })
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1477,20 +2012,16 @@ impl IndexDb {
             .map_err(|e| StorageError::Serialization(format!("JSON serialize error: {}", e)))?;
         let is_empty = list.is_empty();
 
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             if is_empty {
-                versions.remove(&ks_key).map_err(|e| StorageError::Database(e.to_string()))?;
+                versions.remove(&ks_key).map_err(db_error)?;
             } else {
-                versions
-                    .insert(&ks_key, &json[..])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
+                versions.insert(&ks_key, &json[..]).map_err(db_error)?;
             }
-            db.persist(PersistMode::SyncAll)
-                .map_err(|e| StorageError::Database(e.to_string()))?;
+            db.persist(PersistMode::SyncAll).map_err(db_error)?;
             Ok::<(), StorageError>(())
         })
         .await
-        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Retrieves a version list directly from the `versions` keyspace.
@@ -1508,7 +2039,7 @@ impl IndexDb {
             Ok(Some(value)) => serde_json::from_slice(&value)
                 .map_err(|e| StorageError::Serialization(format!("JSON parse error: {}", e))),
             Ok(None) => Ok(VersionList::new()),
-            Err(e) => Err(StorageError::Database(e.to_string())),
+            Err(e) => Err(db_error(e)),
         })
         .await
         .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1535,8 +2066,7 @@ impl IndexDb {
             };
 
             for guard in iter {
-                let (key_bytes, value_bytes) =
-                    guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                 let key_str = std::str::from_utf8(&key_bytes)
                     .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1580,8 +2110,7 @@ impl IndexDb {
             };
 
             for guard in iter {
-                let (key_bytes, value_bytes) =
-                    guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                 let key_str = std::str::from_utf8(&key_bytes)
                     .map_err(|e| StorageError::Database(e.to_string()))?
@@ -1630,8 +2159,7 @@ impl IndexDb {
             let dump_ks = |name: &str, ks: &Keyspace| -> Result<KeyspaceSnapshot, StorageError> {
                 let mut entries = Vec::new();
                 for guard in ks.iter() {
-                    let (k, v) =
-                        guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                    let (k, v) = guard.into_inner().map_err(db_error)?;
                     entries.push((k.to_vec(), v.to_vec()));
                 }
                 Ok(KeyspaceSnapshot {
@@ -1679,7 +2207,7 @@ impl IndexDb {
         let blob_refs = self.blob_refs.clone();
         let digest_keyspaces = self.digest_keyspaces.clone();
 
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let resolve_ks = |name: &str| -> Option<&Keyspace> {
                 match name {
                     "objects" => Some(&objects),
@@ -1702,7 +2230,7 @@ impl IndexDb {
                         .filter_map(|guard| guard.into_inner().ok().map(|(k, _)| k.to_vec()))
                         .collect();
                     for key in keys {
-                        ks.remove(&key[..]).map_err(|e| StorageError::Database(e.to_string()))?;
+                        ks.remove(&key[..]).map_err(db_error)?;
                     }
                 }
             }
@@ -1717,9 +2245,8 @@ impl IndexDb {
                 }
             }
 
-            batch.commit().map_err(|e| StorageError::Database(e.to_string()))?;
-            db.persist(PersistMode::SyncAll)
-                .map_err(|e| StorageError::Database(e.to_string()))?;
+            batch.commit().map_err(db_error)?;
+            db.persist(PersistMode::SyncAll).map_err(db_error)?;
 
             // The restored records bypassed the digests: describe them anew.
             // They also bring a history this index did not see, so a horizon
@@ -1734,7 +2261,6 @@ impl IndexDb {
             Ok::<(), StorageError>(())
         })
         .await
-        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     // ========================================================================
@@ -1769,11 +2295,10 @@ impl IndexDb {
         let objects = self.objects.clone();
         let buckets = self.buckets.clone();
         let iam = self.iam.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             Self::rebuild_digests(&db, &objects, &buckets, &iam, &keyspaces)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Every stored version digest, in ring order.
@@ -1792,7 +2317,7 @@ impl IndexDb {
                 .collect()
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// A page of the stored version digests in ring order: those whose ring
@@ -1843,7 +2368,7 @@ impl IndexDb {
                 .collect()
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Compares the stored version digests with the ones the records give, in
@@ -1891,7 +2416,7 @@ impl IndexDb {
             Ok(check)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// The tombstone horizon of this node, once settled
@@ -1911,7 +2436,7 @@ impl IndexDb {
             Ok(Some(horizon))
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Settles the tombstone horizon: the HLC from which every delete on this
@@ -1932,7 +2457,7 @@ impl IndexDb {
     ) -> Result<TombstoneHorizon, StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let stored = keyspaces
                 .meta
                 .get(TOMBSTONE_HORIZON_KEY)
@@ -1971,7 +2496,6 @@ impl IndexDb {
             Ok(horizon)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Durably records an explicit start of a server in single mode.
@@ -1984,7 +2508,7 @@ impl IndexDb {
     /// so an identity created by a failed bootstrap cannot bypass preflight.
     pub async fn mark_single_mode_open(&self) -> Result<(), StorageError> {
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let meta = db
                 .keyspace(CLUSTER_META_KEYSPACE, KeyspaceCreateOptions::default)
                 .map_err(db_error)?;
@@ -1992,7 +2516,6 @@ impl IndexDb {
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Durably registers a bounded scan page with one atomic batch and fsync.
@@ -2012,7 +2535,7 @@ impl IndexDb {
                 Ok((key, value))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let mut batch = db.batch();
             for (key, value) in entries {
                 if !keyspaces.meta.contains_key(&key).map_err(db_error)? {
@@ -2026,7 +2549,6 @@ impl IndexDb {
             Ok(())
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Whether one key still owes confirmation from its owners.
@@ -2035,7 +2557,7 @@ impl IndexDb {
         let key = [LEGACY_MIGRATION_QUEUE_PREFIX, full_key.as_bytes()].concat();
         task::spawn_blocking(move || keyspaces.meta.contains_key(key).map_err(db_error))
             .await
-            .map_err(db_error)?
+            .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// A bounded page of outstanding migration obligations, including keys
@@ -2073,7 +2595,7 @@ impl IndexDb {
             Ok(page)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Durably removes an obligation after every current owner was confirmed.
@@ -2081,12 +2603,11 @@ impl IndexDb {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
         let key = [LEGACY_MIGRATION_QUEUE_PREFIX, full_key.as_bytes()].concat();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             keyspaces.meta.remove(key).map_err(db_error)?;
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// A page of unversioned live records stored without an HLC.
@@ -2119,14 +2640,16 @@ impl IndexDb {
             let mut result = Vec::new();
             for guard in iter {
                 let (key, value) = guard.into_inner().map_err(db_error)?;
-                let key = std::str::from_utf8(&key).map_err(db_error)?;
+                let key =
+                    std::str::from_utf8(&key).map_err(|e| StorageError::Database(e.to_string()))?;
                 let full_key = format!("{restore}{key}");
                 // Some objects-keyspace entries (e.g. old multipart state)
                 // need not be IndexRecords. Reject system keys before decoding.
                 if !markers && full_key.starts_with("__system__/") {
                     continue;
                 }
-                let record: IndexRecord = bincode::deserialize(&value).map_err(db_error)?;
+                let record: IndexRecord = bincode::deserialize(&value)
+                    .map_err(|e| StorageError::Database(e.to_string()))?;
                 if super::migration::is_legacy_migration_record(&full_key, &record) {
                     result.push((full_key, record));
                     if result.len() == max_keys {
@@ -2137,7 +2660,7 @@ impl IndexDb {
             Ok(result)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Whether the last complete legacy-object migration is still trusted.
@@ -2149,7 +2672,7 @@ impl IndexDb {
             keyspaces.meta.contains_key(LEGACY_MIGRATION_COMPLETE_KEY).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Durably records completion after a caller scanned every migration page.
@@ -2158,7 +2681,7 @@ impl IndexDb {
     pub async fn mark_legacy_migration_complete(&self) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let mut batch = db.batch();
             batch.insert(&keyspaces.meta, LEGACY_MIGRATION_COMPLETE_KEY, [1]);
             batch.remove(&keyspaces.meta, LAST_OPEN_SINGLE_KEY);
@@ -2166,7 +2689,6 @@ impl IndexDb {
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Whether this node finished adopting the bucket configurations it
@@ -2178,7 +2700,7 @@ impl IndexDb {
             keyspaces.meta.contains_key(BUCKET_CONFIGS_ADOPTED_KEY).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Records, durably, that every bucket configuration this node stored
@@ -2187,7 +2709,7 @@ impl IndexDb {
     pub async fn mark_bucket_configs_adopted(&self) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let mut batch = db.batch();
             batch.insert(&keyspaces.meta, BUCKET_CONFIGS_ADOPTED_KEY, [1]);
             batch.insert(&keyspaces.meta, BUCKET_CONFIG_HISTORY_CHECK_KEY, [1]);
@@ -2195,7 +2717,6 @@ impl IndexDb {
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Whether local configurations require confirmation of their owners'
@@ -2207,7 +2728,7 @@ impl IndexDb {
             keyspaces.meta.contains_key(BUCKET_CONFIG_HISTORY_CHECK_KEY).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Whether this node saw every node of its pool adopt its bucket
@@ -2219,7 +2740,7 @@ impl IndexDb {
             keyspaces.meta.contains_key(BUCKET_CONFIG_QUORUM_READS_KEY).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Records, durably, that every node of this node's pool adopted its
@@ -2228,7 +2749,7 @@ impl IndexDb {
     pub async fn mark_bucket_config_quorum_reads(&self) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             let mut batch = db.batch();
             batch.insert(&keyspaces.meta, BUCKET_CONFIG_QUORUM_READS_KEY, [1]);
             batch.insert(&keyspaces.meta, BUCKET_CONFIG_HISTORY_CHECK_KEY, [1]);
@@ -2236,7 +2757,6 @@ impl IndexDb {
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Whether this node saw every node of its pool hold no IAM of its own
@@ -2246,7 +2766,7 @@ impl IndexDb {
         let keyspaces = self.digest_keyspaces()?;
         task::spawn_blocking(move || keyspaces.meta.contains_key(IAM_ADOPTED_KEY).map_err(db_error))
             .await
-            .map_err(db_error)?
+            .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Records, durably, that every node of this node's pool holds no IAM of
@@ -2256,12 +2776,11 @@ impl IndexDb {
     pub async fn mark_iam_adopted(&self) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             keyspaces.meta.insert(IAM_ADOPTED_KEY, [1]).map_err(db_error)?;
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// The record of this node's place in the move of the pool's bucket
@@ -2278,7 +2797,7 @@ impl IndexDb {
                 .map(|value| value.to_vec()))
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Stores, durably, the record of this node's place in the move of the
@@ -2289,12 +2808,11 @@ impl IndexDb {
     ) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             keyspaces.meta.insert(BUCKET_METADATA_PLACEMENT_KEY, record).map_err(db_error)?;
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// The opaque pool generation record, or none before its first cluster start.
@@ -2304,19 +2822,18 @@ impl IndexDb {
             Ok(keyspaces.meta.get(POOL_GENERATION_KEY).map_err(db_error)?.map(|v| v.to_vec()))
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Stores pool membership durably. The cluster layer validates its evolution.
     pub async fn store_pool_generation(&self, record: Vec<u8>) -> Result<(), StorageError> {
         let keyspaces = self.digest_keyspaces()?;
         let db = self.db.clone();
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             keyspaces.meta.insert(POOL_GENERATION_KEY, record).map_err(db_error)?;
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     /// Every record of this node's progress in moving the pool's keys to a
@@ -2337,7 +2854,7 @@ impl IndexDb {
                 .collect()
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Stores, durably, one record of this node's progress in moving the
@@ -2351,12 +2868,11 @@ impl IndexDb {
         let db = self.db.clone();
         let mut key = REBALANCE_PREFIX.to_vec();
         key.extend_from_slice(name.as_bytes());
-        task::spawn_blocking(move || {
+        self.spawn_mutation(move || {
             keyspaces.meta.insert(key, record).map_err(db_error)?;
             db.persist(PersistMode::SyncAll).map_err(db_error)
         })
         .await
-        .map_err(db_error)?
     }
 
     // ========================================================================
@@ -2392,8 +2908,7 @@ impl IndexDb {
                 [(&objects, ""), (&buckets, "__system__/__s4_bucket_marker_")]
             {
                 for guard in keyspace.iter() {
-                    let (key_bytes, value_bytes) =
-                        guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                    let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
                     let record: IndexRecord = bincode::deserialize(&value_bytes)
                         .map_err(|e| StorageError::Serialization(e.to_string()))?;
                     if record.is_tombstone() {
@@ -2426,8 +2941,7 @@ impl IndexDb {
             let mut live_hashes = std::collections::HashSet::new();
 
             for guard in objects.iter() {
-                let (_key_bytes, value_bytes) =
-                    guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                let (_key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                 let record: IndexRecord = bincode::deserialize(&value_bytes)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -2473,8 +2987,7 @@ impl IndexDb {
                            manifest_blob_ids: &mut HashSet<BlobId>|
              -> Result<(), StorageError> {
                 for guard in ks.iter() {
-                    let (_key_bytes, value_bytes) =
-                        guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                    let (_key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                     let record: IndexRecord = bincode::deserialize(&value_bytes)
                         .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -2551,7 +3064,7 @@ impl IndexDb {
             Ok(refs)
         })
         .await
-        .map_err(db_error)?
+        .map_err(|e| StorageError::Database(e.to_string()))?
     }
 
     /// Scans the objects keyspace and returns all records stored in the given volume.
@@ -2591,8 +3104,7 @@ impl IndexDb {
                            results: &mut Vec<(KeyspaceId, String, IndexRecord)>|
              -> Result<(), StorageError> {
                 for guard in ks.iter() {
-                    let (key_bytes, value_bytes) =
-                        guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                    let (key_bytes, value_bytes) = guard.into_inner().map_err(db_error)?;
 
                     let record: IndexRecord = bincode::deserialize(&value_bytes)
                         .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -3874,5 +4386,366 @@ mod tests {
 
         // persist() should succeed even with no pending data.
         index_db.persist().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod admission_commit_tests {
+    use super::*;
+    use crate::storage::{
+        capacity::{CapacityError, CapacitySource, DiskCapacity},
+        disk_guard::{DiskGuard, DiskGuardConfig, WriteKind},
+        write_admission::WriteAdmission,
+    };
+    use std::{sync::Arc, time::Duration};
+    struct Source;
+    impl CapacitySource for Source {
+        fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+            Ok(DiskCapacity {
+                total_bytes: 1_000_000,
+                available_bytes: 900_000,
+            })
+        }
+    }
+    #[tokio::test]
+    async fn admission_lives_in_the_blocking_commit_after_its_caller_is_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IndexDb::new(dir.path()).unwrap();
+        let pause = Arc::new(CommitPause {
+            entered: Default::default(),
+            release: std::sync::Barrier::new(2),
+            finished: Default::default(),
+        });
+        *index.commit_pause.lock().unwrap() = Some(pause.clone());
+        let index = Arc::new(index);
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 100_000, Duration::from_secs(1)).unwrap(),
+                Arc::new(Source),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let ops = vec![BatchOp {
+            keyspace: KeyspaceId::Journal,
+            action: BatchAction::Put(b"probe".to_vec(), b"value".to_vec()),
+        }];
+        let expected = index.wal_upper_bound(&ops).unwrap();
+        let mut permit = WriteAdmission::enabled(guard.clone())
+            .begin(WriteKind::ClientData, 0, expected)
+            .unwrap();
+        let request = tokio::spawn({
+            let index = index.clone();
+            async move { index.batch_write_admitted(ops, permit.metadata.take()).await }
+        });
+        pause.entered.notified().await;
+        request.abort();
+        let cancelled = request.await;
+        guard.refresh().await.unwrap();
+        let during = guard.snapshot().reserved_bytes;
+        pause.release.wait();
+        pause.finished.notified().await;
+        assert!(cancelled.unwrap_err().is_cancelled());
+        assert_eq!(during, u128::from(expected));
+        assert_eq!(guard.snapshot().reserved_bytes, u128::from(expected));
+        assert_eq!(
+            &*index.journal_keyspace().get(b"probe").unwrap().unwrap(),
+            b"value"
+        );
+        guard.refresh().await.unwrap();
+        assert_eq!(guard.snapshot().reserved_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod poisoned_and_relocation_tests {
+    use super::*;
+    use crate::storage::capacity::{CapacityError, CapacitySource, DiskCapacity};
+    use crate::storage::disk_guard::{DiskGuard, DiskGuardConfig, WriteKind};
+    use crate::storage::write_admission::WriteAdmission;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn record(file_id: u32, offset: u64) -> IndexRecord {
+        IndexRecord::new(
+            file_id,
+            offset,
+            4,
+            [7; 32],
+            "etag".into(),
+            "text/plain".into(),
+        )
+    }
+
+    fn put(key: &str, record: &IndexRecord) -> BatchOp {
+        BatchOp {
+            keyspace: KeyspaceId::Objects,
+            action: BatchAction::Put(key.as_bytes().to_vec(), bincode::serialize(record).unwrap()),
+        }
+    }
+
+    struct Roomy;
+    impl CapacitySource for Roomy {
+        fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+            Ok(DiskCapacity {
+                total_bytes: 1_000_000,
+                available_bytes: 900_000,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_poisoned_commit_latches_the_index_for_every_later_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IndexDb::new(dir.path()).unwrap();
+        let state = index.write_state().clone();
+        let changes = state.subscribe();
+        index.batch_write(vec![put("b/one", &record(1, 0))]).await.unwrap();
+
+        index.fail_next_commit_poisoned();
+        let failed = index.batch_write(vec![put("b/two", &record(1, 10))]).await;
+        assert!(matches!(failed, Err(StorageError::IndexPoisoned)));
+        assert!(state.is_poisoned(), "latched inside the commit worker");
+        assert!(changes.has_changed().unwrap());
+
+        // Nothing later reaches fjall: batch, put, delete, persist, journal clear.
+        for result in [
+            index.batch_write(vec![put("b/three", &record(1, 20))]).await,
+            index.put("b/four", &record(1, 30)).await,
+            index.delete("b/one").await,
+            index.persist(),
+            index.compact_journal_all().map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(StorageError::IndexPoisoned)),
+                "{result:?}"
+            );
+        }
+        // Reads keep working.
+        assert!(index.get("b/one").await.unwrap().is_some());
+        assert!(index.get("b/three").await.unwrap().is_none());
+        assert!(index.probe_write_state().await);
+    }
+
+    #[tokio::test]
+    async fn cancellation_keeps_the_exclusive_relocation_barrier_in_the_io_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(IndexDb::new(dir.path()).unwrap());
+        let pause = Arc::new(CommitPause {
+            entered: Default::default(),
+            release: std::sync::Barrier::new(2),
+            finished: Default::default(),
+        });
+        *index.commit_pause.lock().unwrap() = Some(pause.clone());
+        let request = tokio::spawn({
+            let index = index.clone();
+            async move {
+                let barrier = index.relocation_barrier().await;
+                let mut budget = crate::storage::CompactionBudget::admit(
+                    None,
+                    index.write_state().clone(),
+                    0,
+                    0,
+                )
+                .unwrap();
+                barrier.commit(vec![put("b/live", &record(9, 0))], &mut budget).await
+            }
+        });
+        pause.entered.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let exclusive_still_held = index.relocation_gate.try_read().is_err();
+        pause.release.wait();
+        pause.finished.notified().await;
+        let _gate = index.relocation_gate.read().await;
+        assert!(
+            exclusive_still_held,
+            "cancellation must not expose an in-progress relocation"
+        );
+        assert_eq!(index.get("b/live").await.unwrap().unwrap().file_id, 9);
+    }
+
+    #[tokio::test]
+    async fn direct_metadata_paths_and_auxiliary_stores_share_the_latch() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(IndexDb::new(dir.path()).unwrap());
+        let dedup = crate::storage::Deduplicator::new(
+            index.dedup_keyspace(),
+            crate::storage::placement::PlacementGroupId::LOCAL,
+        )
+        .with_index(index.clone());
+        let journal = crate::storage::MetadataJournal::new(
+            index.journal_keyspace(),
+            crate::storage::placement::PlacementGroupId::LOCAL,
+        )
+        .unwrap()
+        .with_index(index.clone());
+        let failed =
+            index.write_checked(|| Err::<(), _>(StorageError::from(fjall::Error::Poisoned)));
+        assert!(matches!(failed, Err(StorageError::IndexPoisoned)));
+        assert!(matches!(
+            index.put_version_list("b", "key", &VersionList::default()).await,
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(matches!(
+            index.restore_keyspaces(Vec::new()).await,
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(matches!(
+            dedup.register_content([1; 32], 1, 0),
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(matches!(
+            dedup.clear_all(),
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(matches!(
+            journal.compact(Some(u64::MAX)),
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(index.get("b/key").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn admission_refuses_every_kind_once_the_index_is_poisoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = IndexDb::new(dir.path()).unwrap();
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 100, std::time::Duration::from_secs(1)).unwrap(),
+                Arc::new(Roomy),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let admission =
+            WriteAdmission::enabled(guard.clone()).with_index_state(index.write_state().clone());
+        let permit = admission.begin(WriteKind::Reclaim, 10, 10).unwrap();
+        index.write_state().mark_poisoned();
+        for kind in [
+            WriteKind::ClientData,
+            WriteKind::Reclaim,
+            WriteKind::Internal,
+            WriteKind::Compaction,
+        ] {
+            assert!(matches!(
+                admission.begin(kind, 1, 1),
+                Err(StorageError::IndexPoisoned)
+            ));
+        }
+        // A permit admitted before the latch refuses its next portion.
+        assert!(matches!(
+            permit.volume.as_ref().unwrap().ensure_writable(),
+            Err(StorageError::IndexPoisoned)
+        ));
+        assert!(matches!(
+            crate::storage::write_admission::CompactionBudget::admit(
+                Some(&guard),
+                index.write_state().clone(),
+                1,
+                1
+            ),
+            Err(StorageError::IndexPoisoned)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_read_a_location_before_compaction_names_the_new_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(IndexDb::new(dir.path()).unwrap());
+        index.batch_write(vec![put("b/live", &record(3, 100))]).await.unwrap();
+
+        // Compaction copies (3, 100) to (9, 0) and retires volume 3.
+        {
+            let barrier = index.relocation_barrier().await;
+            // No other commit runs while the barrier is held.
+            let waiting = tokio::spawn({
+                let index = index.clone();
+                async move { index.batch_write(vec![put("b/late", &record(3, 100))]).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!waiting.is_finished(), "a commit waits for the barrier");
+            let mut budget = crate::storage::write_admission::CompactionBudget::admit(
+                None,
+                index.write_state().clone(),
+                0,
+                0,
+            )
+            .unwrap();
+            barrier.commit(vec![put("b/live", &record(9, 0))], &mut budget).await.unwrap();
+            barrier.retire(3, HashMap::from([(100, (9, 0))]));
+            drop(barrier);
+            // The waiting commit read (3, 100) before the move: it publishes (9, 0).
+            waiting.await.unwrap().unwrap();
+        }
+        let late = index.get("b/late").await.unwrap().unwrap();
+        assert_eq!((late.file_id, late.offset), (9, 0));
+
+        // Direct puts, dedup entries created and blob refs created translate too.
+        index.put("b/direct", &record(3, 100)).await.unwrap();
+        let direct = index.get("b/direct").await.unwrap().unwrap();
+        assert_eq!((direct.file_id, direct.offset), (9, 0));
+        let dedup_key = b"dedup-key".to_vec();
+        index
+            .batch_write(vec![
+                BatchOp {
+                    keyspace: KeyspaceId::Dedup,
+                    action: BatchAction::IncrementDedupRef {
+                        key: dedup_key.clone(),
+                        volume_id: 3,
+                        offset: 100,
+                    },
+                },
+                BatchOp {
+                    keyspace: KeyspaceId::BlobRefs,
+                    action: BatchAction::AdjustBlobRef {
+                        blob_id: vec![1; 32],
+                        committed: 1,
+                        staged: 0,
+                        location: Some((3, 100)),
+                    },
+                },
+            ])
+            .await
+            .unwrap();
+        let entry: DedupEntry =
+            bincode::deserialize(&index.dedup_keyspace().get(&dedup_key).unwrap().unwrap())
+                .unwrap();
+        assert_eq!((entry.volume_id, entry.offset), (9, 0));
+        let blob: BlobRefEntry =
+            bincode::deserialize(&index.blob_refs_keyspace().get([1u8; 32]).unwrap().unwrap())
+                .unwrap();
+        assert_eq!((blob.location.volume_id, blob.location.offset), (9, 0));
+
+        // A location of the retired volume that was not moved is refused,
+        // whichever way it would be published.
+        for op in [
+            put("b/dead", &record(3, 200)),
+            BatchOp {
+                keyspace: KeyspaceId::Dedup,
+                action: BatchAction::IncrementDedupRef {
+                    key: b"other".to_vec(),
+                    volume_id: 3,
+                    offset: 200,
+                },
+            },
+        ] {
+            assert!(matches!(
+                index.batch_write(vec![op]).await,
+                Err(StorageError::VolumeRetired {
+                    volume_id: 3,
+                    offset: 200
+                })
+            ));
+        }
+        assert!(index.get("b/dead").await.unwrap().is_none());
+        assert!(
+            !index.write_state().is_poisoned(),
+            "a stale location is not a poisoned index"
+        );
+        // A tombstone names no blob: never refused for its file id.
+        let mut tombstone = record(3, 200);
+        tombstone.is_delete_marker = true;
+        index.batch_write(vec![put("b/gone", &tombstone)]).await.unwrap();
     }
 }

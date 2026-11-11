@@ -1,3 +1,26 @@
+# v1.4.0-free-space-warn
+
+# Disk Space Protection and Recovery
+
+**Release Overview**
+S4 now protects a configurable disk reserve for metadata and recovery work. Single and cluster nodes report disk pressure, refuse writes when space is insufficient, and retain deferred delivery and repair until space returns.
+
+## 🚀 New Features (All Editions)
+* **Single-node disk reserve:** Object writes and multipart uploads return `507 InsufficientStorage` before consuming the configured reserve. DELETE, multipart abort and lifecycle can use that reserve for metadata; logical deletion does not immediately free volume bytes.
+* **Cluster disk reserve:** A full replica no longer prevents writes when the remaining replicas meet quorum; otherwise disk-space refusals return `507`. Updated nodes retain deferred delivery and repair until space returns; older coordinators may still return `503` during a rolling upgrade.
+* **Disk space visibility:** Single and cluster nodes expose disk state, reserve and measurement freshness in health, logs and Prometheus.
+
+## 🏢 Enterprise Edition
+* **EC disk reserve:** Shard writes preserve the node's disk reserve. Repair remains pending when a target lacks space and can resume after space returns.
+
+## 🐛 Bug Fixes
+* **Disk recovery:** Compaction preserves half the disk reserve and frees closed empty volumes without copying. A poisoned metadata index now reports its state and refuses writes with `503` and `Retry-After` until the node restarts.
+* **Versioned lifecycle:** Noncurrent-version expiration and removal of orphan delete markers now read existing versions correctly. Review already configured lifecycle rules before upgrading: these actions now delete eligible versions that earlier releases left behind.
+
+## ⚠️ Upgrade Notes
+* **Disk configuration:** Invalid or incompatible disk, EC and rebalance thresholds now refuse startup; small filesystems need explicit reserve settings. An incompatible filesystem resize stops the node with a configuration error.
+
+
 # v1.3.0-anti-entropy
 
 # Anti-Entropy, Shared Cluster State and Online Pool Growth

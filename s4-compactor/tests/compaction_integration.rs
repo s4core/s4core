@@ -784,6 +784,8 @@ async fn test_partial_compaction_preserves_journal() {
         max_volume_size: 1024 * 1024 * 1024,
         multipart_session_ttl_secs: 24 * 3600,
         dry_run: false,
+        seal_settle: std::time::Duration::ZERO,
+        crash_point: None,
     };
 
     let compactor = VolumeCompactor::new(

@@ -481,7 +481,10 @@ impl IamCatchUp {
                         key.key
                     ))
                 }
-                Settled::Ambiguous(why) | Settled::Failed(why) => {
+                Settled::DeferredIndexPoisoned(why)
+                | Settled::DeferredNoRoom(why)
+                | Settled::Ambiguous(why)
+                | Settled::Failed(why) => {
                     return Err(format!("{}: {why}", key.key));
                 }
             }

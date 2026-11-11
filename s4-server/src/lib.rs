@@ -22,6 +22,7 @@ pub mod cluster_bootstrap;
 pub mod compaction_worker;
 pub mod config;
 pub mod config_adoption;
+pub mod disk_monitor;
 pub mod edition;
 pub mod iam_adoption;
 pub mod iam_upkeep;

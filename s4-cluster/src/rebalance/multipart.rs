@@ -48,6 +48,8 @@ const CHUNK: usize = 1024 * 1024;
 /// What became of handing one upload over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadHandedOver {
+    /// A receiver remains available but lacks room; no handover is confirmed.
+    NoRoom(String),
     /// Every replica asked holds the session and this node's parts.
     InStep {
         /// Parts sent.
@@ -69,7 +71,7 @@ impl UploadHandedOver {
         match self {
             Self::InStep { .. } => (1, String::new()),
             Self::Gone => (2, String::new()),
-            Self::Failed(why) => (3, why.clone()),
+            Self::NoRoom(why) | Self::Failed(why) => (3, why.clone()),
             Self::Damaged(why) => (4, why.clone()),
         }
     }
@@ -102,6 +104,8 @@ pub enum UploadStanding {
         holders: Vec<NodeId>,
         /// Replicas that answered with no session of it.
         lacking: Vec<NodeId>,
+        /// Replicas that did not answer; they do not confirm a handover.
+        unanswered: Vec<NodeId>,
     },
     /// Fewer replicas than a write quorum of any group hold it, even with
     /// those that did not answer: it was completed or aborted.
@@ -122,6 +126,8 @@ pub struct MultipartTransfer {
     local: NodeId,
     topology_epoch: u64,
     call_timeout: Duration,
+    #[cfg(test)]
+    before_transfer: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl MultipartTransfer {
@@ -141,7 +147,14 @@ impl MultipartTransfer {
             local,
             topology_epoch,
             call_timeout: Duration::from_secs(60),
+            #[cfg(test)]
+            before_transfer: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn before_next_transfer(&self, step: futures::future::BoxFuture<'static, ()>) {
+        *self.before_transfer.lock().unwrap_or_else(|e| e.into_inner()) = Some(step);
     }
 
     /// This node's sessions, a page at a time.
@@ -163,7 +176,7 @@ impl MultipartTransfer {
         self.storage
             .abort_multipart_native(upload_id)
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))
+            .map_err(ClusterError::from_storage)
     }
 
     /// The session of `upload_id` on this node, if it holds one.
@@ -205,6 +218,7 @@ impl MultipartTransfer {
                 return UploadStanding::Open {
                     holders: open,
                     lacking,
+                    unanswered: unanswered.into_iter().map(|(node, _)| node).collect(),
                 };
             }
             if holding + maybe >= usize::from(requirement.count) {
@@ -217,10 +231,10 @@ impl MultipartTransfer {
         }
     }
 
-    /// Brings the replicas of `bucket/key` among `targets` — every one when
-    /// `None` — that hold no session of the upload `upload_id` to it, while
-    /// it lives: handed over from here when this node holds it open, else
-    /// asked of a replica that does ([`Self::ask_to_hand_over`]).
+    /// Reconciles the session and parts of `upload_id` on `targets` (all
+    /// replicas when `None`) while the upload lives. An Open session can still
+    /// lack a refused part. Available holders transfer their parts without
+    /// replacing newer target records; a target never confirms its own copy.
     pub async fn bring_to(
         &self,
         bucket: &str,
@@ -229,33 +243,180 @@ impl MultipartTransfer {
         targets: Option<&[NodeId]>,
     ) -> UploadHandedOver {
         let (holders, lacking) = match self.standing(bucket, key, upload_id).await {
-            UploadStanding::Open { holders, lacking } => (holders, lacking),
+            UploadStanding::Open {
+                holders,
+                lacking,
+                unanswered,
+            } => {
+                if targets
+                    .is_some_and(|targets| targets.iter().any(|node| unanswered.contains(node)))
+                {
+                    return UploadHandedOver::Failed(
+                        "an explicit handover target did not answer".into(),
+                    );
+                }
+                (holders, lacking)
+            }
             UploadStanding::Closed { .. } => return UploadHandedOver::Gone,
             UploadStanding::Unknown(why) => return UploadHandedOver::Failed(why),
         };
-        let wanted: Vec<NodeId> = lacking
-            .into_iter()
+        // An Open session does not prove that every part arrived: admission
+        // may have refused an UploadPart after creating the session. Reconcile
+        // parts from each available holder, retaining newer target records.
+        let wanted: Vec<_> = holders
+            .iter()
+            .chain(&lacking)
+            .copied()
             .filter(|node| targets.is_none_or(|targets| targets.contains(node)))
             .collect();
         if wanted.is_empty() {
             return UploadHandedOver::InStep { parts: 0, bytes: 0 };
         }
-        if holders.contains(&self.local) {
-            if let Some(session) = self.local_session(upload_id).await {
-                return self.hand_over_live(&session, Some(&wanted)).await;
+        #[cfg(test)]
+        {
+            let step = self.before_transfer.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(step) = step {
+                step.await;
             }
         }
-        let mut outcome = UploadHandedOver::Failed("no replica holds the upload open".into());
-        for holder in holders.into_iter().filter(|holder| *holder != self.local) {
-            outcome = self.ask_to_hand_over(holder, bucket, key, upload_id, &wanted).await;
-            if matches!(
-                outcome,
-                UploadHandedOver::InStep { .. } | UploadHandedOver::Gone
-            ) {
-                return outcome;
+        let mut sent = (0, 0);
+        let mut failure = None;
+        let mut asked = false;
+        for holder in holders {
+            let receivers: Vec<_> = wanted.iter().copied().filter(|node| *node != holder).collect();
+            if receivers.is_empty() {
+                continue;
+            }
+            asked = true;
+            // Existing durable part records can already prove convergence.
+            // This also avoids asking an older holder to delegate a transfer
+            // when its target already holds every one of those parts.
+            if self.parts_current(holder, &receivers, bucket, key, upload_id).await {
+                continue;
+            }
+            let outcome = if holder == self.local {
+                match self.local_session(upload_id).await {
+                    Some(session) => self.hand_over_live(&session, Some(&receivers)).await,
+                    None => {
+                        UploadHandedOver::Failed("source session changed during handover".into())
+                    }
+                }
+            } else {
+                // A local target is repaired by another holder: no self-RPC,
+                // and its own stale part is never taken as proof of delivery.
+                self.ask_to_hand_over(holder, bucket, key, upload_id, &receivers).await
+            };
+            let outcome = match outcome {
+                UploadHandedOver::InStep { .. }
+                    if !self.parts_current(holder, &receivers, bucket, key, upload_id).await =>
+                {
+                    UploadHandedOver::Failed(
+                        "receiver part records do not yet confirm handover".into(),
+                    )
+                }
+                other => other,
+            };
+            match outcome {
+                UploadHandedOver::InStep { parts, bytes } => {
+                    sent.0 += parts;
+                    sent.1 += bytes;
+                }
+                other => {
+                    let other = match other {
+                        UploadHandedOver::Gone => UploadHandedOver::Failed(
+                            "upload changed during handover; recheck next pass".into(),
+                        ),
+                        other => other,
+                    };
+                    if matches!(other, UploadHandedOver::Damaged(_))
+                        || failure.is_none()
+                        || (matches!(other, UploadHandedOver::NoRoom(_))
+                            && !matches!(failure, Some(UploadHandedOver::Damaged(_))))
+                    {
+                        failure = Some(other);
+                    }
+                }
             }
         }
-        outcome
+        // A replica may stop after standing() answered. Preparation is not
+        // the write quorum: when all remaining respondents actually hold the
+        // parts, let fan-out apply WriteRule and leave hints for the missing
+        // replicas. Explicit targets still require confirmation, and NoRoom
+        // and damaged copies never take this availability-only fallback.
+        if targets.is_none()
+            && matches!(failure, Some(UploadHandedOver::Failed(_)))
+            && self.responding_parts_current(bucket, key, upload_id).await
+        {
+            return UploadHandedOver::InStep {
+                parts: sent.0,
+                bytes: sent.1,
+            };
+        }
+        failure.unwrap_or_else(|| {
+            if asked {
+                UploadHandedOver::InStep {
+                    parts: sent.0,
+                    bytes: sent.1,
+                }
+            } else {
+                UploadHandedOver::Failed("no other holder can confirm the upload's parts".into())
+            }
+        })
+    }
+
+    async fn responding_parts_current(&self, bucket: &str, key: &str, upload_id: &str) -> bool {
+        let UploadStanding::Open {
+            holders, lacking, ..
+        } = self.standing(bucket, key, upload_id).await
+        else {
+            return false;
+        };
+        if holders.is_empty() {
+            return false;
+        }
+        let responding: Vec<_> = holders.iter().chain(&lacking).copied().collect();
+        for holder in holders {
+            let others: Vec<_> =
+                responding.iter().copied().filter(|node| *node != holder).collect();
+            if !self.parts_current(holder, &others, bucket, key, upload_id).await {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Confirm actual part records, never session presence alone. A newer
+    /// target record is retained by the existing multipart ordering rule.
+    async fn parts_current(
+        &self,
+        holder: NodeId,
+        targets: &[NodeId],
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+    ) -> bool {
+        let Ok(Some((MultipartUploadState::Open, source))) =
+            self.inspect(holder, bucket, key, upload_id).await
+        else {
+            return false;
+        };
+        for target in targets {
+            let held = match self.inspect(*target, bucket, key, upload_id).await {
+                Ok(Some((MultipartUploadState::Open, parts))) => parts,
+                Ok(Some((MultipartUploadState::Completing, _))) => continue,
+                _ => return false,
+            };
+            if source.iter().any(|part| {
+                !held.iter().any(|theirs| {
+                    theirs.part_number == part.part_number
+                        && (theirs.physical_hash == part.physical_hash
+                            || theirs.created_at > part.created_at)
+                })
+            }) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Asks `holder` to hand the upload over to `targets` (`PoolMove`).
@@ -282,6 +443,9 @@ impl MultipartTransfer {
             ..proto::PoolMoveRequest::default()
         };
         match self.call(self.rpc_client.send_pool_move(holder, request)).await {
+            Ok(response) if response.upload_no_room => {
+                UploadHandedOver::NoRoom(response.upload_error)
+            }
             Ok(response) => UploadHandedOver::from_outcome(
                 response.upload_outcome,
                 format!("replica {holder}: {}", response.upload_error),
@@ -336,7 +500,9 @@ impl MultipartTransfer {
                 },
             ))
             .await?;
-        if response.success {
+        if response.no_room {
+            Err(ClusterError::NoRoom(response.error))
+        } else if response.success {
             Ok(())
         } else {
             Err(ClusterError::Rpc(response.error))
@@ -420,7 +586,16 @@ impl MultipartTransfer {
             .is_some_and(|now| now.state == MultipartUploadState::Open);
         if !still_open {
             for target in created {
-                let _ = self.abort(target, &session.upload_id, decision.placement_generation).await;
+                if let Err(error) =
+                    self.abort(target, &session.upload_id, decision.placement_generation).await
+                {
+                    return match error {
+                        ClusterError::NoRoom(reason) => UploadHandedOver::NoRoom(reason),
+                        other => UploadHandedOver::Failed(format!(
+                            "closing transferred session on {target}: {other}"
+                        )),
+                    };
+                }
             }
             return UploadHandedOver::Gone;
         }
@@ -440,19 +615,20 @@ impl MultipartTransfer {
         placement_generation: u64,
         created: &mut Vec<NodeId>,
     ) -> Result<(u64, u64), UploadHandedOver> {
-        let failed = |why: String| UploadHandedOver::Failed(format!("replica {target}: {why}"));
+        let failed = |error: ClusterError| match error {
+            ClusterError::NoRoom(reason) => UploadHandedOver::NoRoom(reason),
+            other => UploadHandedOver::Failed(format!("replica {target}: {other}")),
+        };
         let held = match self
             .inspect(target, &session.bucket, &session.key, &session.upload_id)
             .await
-            .map_err(|e| failed(e.to_string()))?
+            .map_err(failed)?
         {
             Some((MultipartUploadState::Open, held)) => held,
             // Completing or done there: its completion is the object's path.
             Some(_) => return Ok((0, 0)),
             None => {
-                self.create(target, session, placement_generation)
-                    .await
-                    .map_err(|e| failed(e.to_string()))?;
+                self.create(target, session, placement_generation).await.map_err(failed)?;
                 created.push(target);
                 Vec::new()
             }
@@ -490,7 +666,7 @@ impl MultipartTransfer {
                     placement_generation,
                 )
                 .await
-                .map_err(|e| failed(e.to_string()))?;
+                .map_err(failed)?;
             if received.physical_hash != record.physical_hash
                 || received.crc32 != record.crc32
                 || received.size != record.size
@@ -518,6 +694,22 @@ impl MultipartTransfer {
         key: &str,
         upload_id: &str,
     ) -> Result<Option<(MultipartUploadState, Vec<MultipartPartRecord>)>, ClusterError> {
+        if target == self.local {
+            let session = match self.storage.get_multipart_session(upload_id).await {
+                Ok(session) => session,
+                Err(s4_core::StorageError::MultipartUploadNotFound { .. }) => return Ok(None),
+                Err(error) => return Err(ClusterError::from_storage(error)),
+            };
+            if session.bucket != bucket || session.key != key {
+                return Ok(None);
+            }
+            let parts = self
+                .storage
+                .list_multipart_parts(upload_id)
+                .await
+                .map_err(ClusterError::from_storage)?;
+            return Ok(Some((session.state, parts)));
+        }
         let request = proto::InspectMultipartUploadReplicaRequest {
             bucket: bucket.to_string(),
             key: key.to_string(),
@@ -586,7 +778,9 @@ impl MultipartTransfer {
             placement_generation,
         };
         let response = self.call(self.rpc_client.send_multipart_create(target, request)).await?;
-        if response.success {
+        if response.no_room {
+            Err(ClusterError::NoRoom(response.error))
+        } else if response.success {
             Ok(())
         } else {
             Err(ClusterError::Rpc(response.error))
@@ -627,6 +821,9 @@ impl MultipartTransfer {
                     .send_multipart_upload_part_stream(target, tokio_stream::iter(chunks)),
             )
             .await?;
+        if response.no_room {
+            return Err(ClusterError::NoRoom(response.error));
+        }
         if !response.success {
             return Err(ClusterError::Rpc(response.error));
         }
@@ -646,9 +843,14 @@ impl MultipartTransfer {
             topology_epoch: self.topology_epoch,
             placement_generation,
         };
-        self.call(self.rpc_client.send_multipart_abort(target, request))
-            .await
-            .map(|_| ())
+        let response = self.call(self.rpc_client.send_multipart_abort(target, request)).await?;
+        if response.no_room {
+            Err(ClusterError::NoRoom(response.error))
+        } else if response.success {
+            Ok(())
+        } else {
+            Err(ClusterError::Rpc(response.error))
+        }
     }
 
     async fn call<T>(

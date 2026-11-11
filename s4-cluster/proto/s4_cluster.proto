@@ -284,6 +284,8 @@ message WriteBlobResponse {
     // The replica refused a write of the cluster's control state made outside
     // the current lease of IAM changes (protocol 8). `success` is false.
     bool lease_fenced = 7;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 8;
 }
 
 message ReadBlobRequest {
@@ -359,6 +361,8 @@ message DeleteBlobResponse {
     // The replica refused a delete of the cluster's control state made
     // outside the current lease of IAM changes (protocol 8).
     bool lease_fenced = 7;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 8;
 }
 
 // The epoch of the lease of IAM changes a write is made under, and the HLC
@@ -506,6 +510,8 @@ message AttachObjectDataResponse {
     // object was overwritten while the promotion was in flight.
     bool attached = 3;
     bool epoch_mismatch = 4;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 5;
 }
 
 message RestoreNamespaceEntryRequest {
@@ -527,6 +533,8 @@ message RestoreNamespaceEntryResponse {
     // False when the replica already had an entry, which always wins.
     bool restored = 3;
     bool epoch_mismatch = 4;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 5;
 }
 
 message DetachObjectDataResponse {
@@ -536,6 +544,8 @@ message DetachObjectDataResponse {
     // object was overwritten while the migration was in flight.
     bool detached = 3;
     bool epoch_mismatch = 4;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 5;
 }
 
 message CreateMultipartUploadReplicaRequest {
@@ -555,6 +565,8 @@ message CreateMultipartUploadReplicaResponse {
     bool success = 1;
     string error = 2;
     bool epoch_mismatch = 3;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 4;
 }
 
 message UploadMultipartPartReplicaHeader {
@@ -581,6 +593,8 @@ message UploadMultipartPartReplicaResponse {
     string etag = 3;
     bytes part_record = 4;         // bincode MultipartPartRecord
     bool epoch_mismatch = 5;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 6;
 }
 
 message InspectMultipartUploadReplicaRequest {
@@ -626,6 +640,8 @@ message CompleteMultipartUploadReplicaResponse {
     string error = 2;
     bytes index_record = 3;        // bincode IndexRecord
     bool epoch_mismatch = 4;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 5;
 }
 
 message AbortMultipartUploadReplicaRequest {
@@ -641,6 +657,8 @@ message AbortMultipartUploadReplicaResponse {
     bool success = 1;
     string error = 2;
     bool epoch_mismatch = 3;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 4;
 }
 
 // ============================================================================
@@ -978,6 +996,8 @@ message HintRequest {
 message HintResponse {
     bool accepted = 1;
     string error = 2;
+    // Physical admission refusal; normal RPC response, never a peer failure.
+    bool no_room = 3;
 }
 
 // ============================================================================
@@ -1101,6 +1121,8 @@ message PoolMoveResponse {
     uint32 upload_outcome = 8;
     // Why, for outcomes 3 and 4.
     string upload_error = 9;
+    // Compatible deferred outcome 3 for older nodes.
+    bool upload_no_room = 10;
 }
 
 message RangeDigestsRequest {

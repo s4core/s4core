@@ -1062,6 +1062,20 @@ impl EcRepairCoordinator {
         mut task: EcRepairTaskRecord,
         error: &EcRepairError,
     ) -> Result<(), EcRepairError> {
+        if matches!(
+            error,
+            EcRepairError::NoRoom { .. } | EcRepairError::IndexPoisoned { .. }
+        ) {
+            task.status = EcRepairStatus::Queued;
+            task.attempts = task.attempts.saturating_sub(1);
+            task.reason = error.to_string();
+            task.updated_at = unix_time_nanos();
+            task.next_retry_at =
+                Some(task.updated_at.saturating_add(self.config().throttle_retry_nanos()));
+            self.metadata.put_repair_task(&task).await?;
+            metrics::counter!("s4_disk_work_deferred_total", "path" => "ec_repair").increment(1);
+            return Ok(());
+        }
         task.status = failure_status_for_error(error);
         task.reason = error.to_string();
         task.updated_at = unix_time_nanos();
@@ -2065,6 +2079,18 @@ fn parse_optional_u64(name: &'static str) -> Result<Option<u64>, EcRepairError> 
 /// Errors returned by the EC repair path.
 #[derive(Debug, Error)]
 pub enum EcRepairError {
+    /// A shard owner must recover its poisoned index before accepting writes.
+    #[error("EC waits for index recovery: {reason}")]
+    IndexPoisoned {
+        /// Diagnostic from the receiver's irreversible write latch.
+        reason: String,
+    },
+    /// A reachable node deferred a physical allocation; retry after reclaim.
+    #[error("EC waits for disk space: {reason}")]
+    NoRoom {
+        /// Diagnostic from the physical admission refusal.
+        reason: String,
+    },
     /// Invalid environment configuration.
     #[error("invalid {name}: {reason}")]
     InvalidConfig {
@@ -2368,6 +2394,8 @@ mod tests {
         reads: Mutex<Vec<u8>>,
         writes: Mutex<HashMap<(u32, u8), Bytes>>,
         fail_write: AtomicBool,
+        no_room: AtomicBool,
+        poisoned: AtomicBool,
     }
 
     impl MemoryShards {
@@ -2438,6 +2466,16 @@ mod tests {
             &self,
             request: EcRepairShardWriteRequest,
         ) -> Result<EcRepairShardWriteAck, EcRepairError> {
+            if self.poisoned.load(Ordering::SeqCst) {
+                return Err(EcRepairError::IndexPoisoned {
+                    reason: "test receiver must restart".into(),
+                });
+            }
+            if self.no_room.load(Ordering::SeqCst) {
+                return Err(EcRepairError::NoRoom {
+                    reason: "test receiver has no room".into(),
+                });
+            }
             if self.fail_write.load(Ordering::SeqCst) {
                 return Err(EcRepairError::ShardWrite {
                     reason: "test writer failure".to_string(),
@@ -2551,6 +2589,102 @@ mod tests {
         assert_eq!(
             shards.writes.lock().unwrap().get(&(0, 1)).unwrap(),
             shard_bytes.get(&(0, 1)).unwrap()
+        );
+        assert_eq!(frontier.updates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn disk_admission_defers_ec_repair_without_ack_or_frontier_and_retries_after_restart() {
+        let (manifest, shard_bytes) =
+            encoded_manifest(EcProfileSnapshot::rs_small(), b"durable waiting task");
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(EcMetadataStore::open(&dir.path().join("ec-meta")).unwrap());
+        let worker = coordinator(local.clone(), EcRepairConfig::default());
+        let metadata = MemoryMetadata::default();
+        install_manifest(&metadata, &manifest).await;
+        let shards = MemoryShards::new(shard_bytes.clone());
+        shards.missing_slots(&[(0, 1)]);
+        shards.no_room.store(true, Ordering::SeqCst);
+        let frontier = MemoryFrontier::default();
+        let task = queue_missing(&worker, &manifest, 1).await;
+        assert!(matches!(
+            worker.repair_task(task.repair_id, &metadata, &shards, &shards, &frontier).await,
+            Err(EcRepairError::NoRoom { .. })
+        ));
+        let mut stored = local.get_repair_task(task.repair_id).await.unwrap().unwrap();
+        assert_eq!(stored.status, EcRepairStatus::Queued);
+        assert_eq!(stored.attempts, 0);
+        assert!(stored.next_retry_at.unwrap() > stored.updated_at);
+        assert!(shards.writes.lock().unwrap().is_empty());
+        assert!(frontier.updates.lock().unwrap().is_empty());
+        drop(worker);
+        drop(local);
+        let reopened = Arc::new(EcMetadataStore::open(&dir.path().join("ec-meta")).unwrap());
+        assert_eq!(
+            reopened.get_repair_task(task.repair_id).await.unwrap().unwrap(),
+            stored
+        );
+        // Advance the persisted schedule without a real-time sleep.
+        stored.next_retry_at = None;
+        reopened.put_repair_task(&stored).await.unwrap();
+        shards.no_room.store(false, Ordering::SeqCst);
+        let report = coordinator(reopened, EcRepairConfig::default())
+            .repair_task(task.repair_id, &metadata, &shards, &shards, &frontier)
+            .await
+            .unwrap();
+        assert!(report.committed);
+        assert_eq!(report.task.status, EcRepairStatus::Succeeded);
+        assert_eq!(
+            shards.writes.lock().unwrap().get(&(0, 1)),
+            shard_bytes.get(&(0, 1))
+        );
+        assert_eq!(frontier.updates.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn poisoned_index_defers_ec_repair_without_ack_or_frontier_and_survives_restart() {
+        let (manifest, shard_bytes) =
+            encoded_manifest(EcProfileSnapshot::rs_small(), b"durable waiting task");
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(EcMetadataStore::open(&dir.path().join("ec-meta")).unwrap());
+        let worker = coordinator(local.clone(), EcRepairConfig::default());
+        let metadata = MemoryMetadata::default();
+        install_manifest(&metadata, &manifest).await;
+        let shards = MemoryShards::new(shard_bytes.clone());
+        shards.missing_slots(&[(0, 1)]);
+        shards.poisoned.store(true, Ordering::SeqCst);
+        let frontier = MemoryFrontier::default();
+        let task = queue_missing(&worker, &manifest, 1).await;
+        assert!(matches!(
+            worker.repair_task(task.repair_id, &metadata, &shards, &shards, &frontier).await,
+            Err(EcRepairError::IndexPoisoned { .. })
+        ));
+        let mut stored = local.get_repair_task(task.repair_id).await.unwrap().unwrap();
+        assert_eq!(stored.status, EcRepairStatus::Queued);
+        assert_eq!(stored.attempts, 0);
+        assert!(stored.next_retry_at.unwrap() > stored.updated_at);
+        assert!(shards.writes.lock().unwrap().is_empty());
+        assert!(frontier.updates.lock().unwrap().is_empty());
+        drop(worker);
+        drop(local);
+        let reopened = Arc::new(EcMetadataStore::open(&dir.path().join("ec-meta")).unwrap());
+        assert_eq!(
+            reopened.get_repair_task(task.repair_id).await.unwrap().unwrap(),
+            stored
+        );
+        // Advance the persisted schedule without a real-time sleep.
+        stored.next_retry_at = None;
+        reopened.put_repair_task(&stored).await.unwrap();
+        shards.poisoned.store(false, Ordering::SeqCst);
+        let report = coordinator(reopened, EcRepairConfig::default())
+            .repair_task(task.repair_id, &metadata, &shards, &shards, &frontier)
+            .await
+            .unwrap();
+        assert!(report.committed);
+        assert_eq!(report.task.status, EcRepairStatus::Succeeded);
+        assert_eq!(
+            shards.writes.lock().unwrap().get(&(0, 1)),
+            shard_bytes.get(&(0, 1))
         );
         assert_eq!(frontier.updates.lock().unwrap().len(), 1);
     }

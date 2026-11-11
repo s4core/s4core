@@ -257,11 +257,7 @@ pub async fn put_bucket_versioning(
                 .await
             {
                 error!("Failed to store versioning configuration: {:?}", e);
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to store versioning configuration",
-                )
-                    .into_response();
+                return super::storage_error_to_response(&e);
             }
         }
         VersioningStatus::Unversioned => {
@@ -554,8 +550,7 @@ pub(crate) async fn write_bucket_config(
         .map(|_| ())
         .map_err(|e| {
             error!(bucket, key, error = %e, "failed to store bucket configuration");
-            S3Error::InternalError("Failed to store bucket configuration".to_string())
-                .into_response()
+            super::storage_error_to_response(&e)
         })
 }
 
@@ -587,8 +582,10 @@ pub(crate) async fn delete_bucket_config(
         return Err(resp);
     }
     // A configuration that is not set is deleted already.
-    let _ = storage.delete_object(SYSTEM_BUCKET, &key).await;
-    Ok(())
+    match storage.delete_object(SYSTEM_BUCKET, &key).await {
+        Ok(()) | Err(s4_core::StorageError::ObjectNotFound { .. }) => Ok(()),
+        Err(error) => Err(super::storage_error_to_response(&error)),
+    }
 }
 
 // ============================================================================

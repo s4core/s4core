@@ -192,8 +192,7 @@ pub async fn put_bucket_object_lock_configuration(
         }
         Err(e) => {
             error!("Failed to save Object Lock configuration: {:?}", e);
-            S3Error::InternalError(format!("Failed to save Object Lock configuration: {}", e))
-                .into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -458,8 +457,7 @@ pub async fn put_object_retention(
         Ok(_) => StatusCode::OK.into_response(),
         Err(e) => {
             error!("Failed to update object retention: {:?}", e);
-            S3Error::InternalError(format!("Failed to update object retention: {}", e))
-                .into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -596,7 +594,7 @@ pub async fn put_object_legal_hold(
         }
         Err(e) => {
             error!("Failed to update legal hold: {:?}", e);
-            S3Error::InternalError(format!("Failed to update legal hold: {}", e)).into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }

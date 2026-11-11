@@ -24,7 +24,7 @@
 //! which is safe to repeat by itself and is kept as that operation.
 //!
 //! A replica that answers late but successfully gets no hint, and neither does
-//! the local node.
+//! the local node unless its physical admission refused the operation.
 //!
 //! # Storage
 //!
@@ -231,6 +231,8 @@ pub struct HintDelivery {
     settle_time: Duration,
     /// Hands this node's open uploads to a replica that missed them.
     multipart: Option<Arc<crate::rebalance::MultipartTransfer>>,
+    local_node_id: NodeId,
+    has_local: bool,
 }
 
 impl HintDelivery {
@@ -254,7 +256,16 @@ impl HintDelivery {
             gossip,
             settle_time: crate::WriteTimeouts::default().replica_write_timeout,
             multipart: None,
+            local_node_id,
+            has_local: false,
         }
+    }
+
+    /// Deliver self hints through the same local handlers used by RPC.
+    pub fn with_local_replica(mut self, local: crate::repair::reconcile::LocalReplica) -> Self {
+        self.reconciler = self.reconciler.with_local_replica(local);
+        self.has_local = true;
+        self
     }
 
     /// The same delivery, handing over native multipart uploads this node
@@ -276,6 +287,9 @@ impl HintDelivery {
     }
 
     fn is_alive(&self, target: NodeId) -> bool {
+        if target == self.local_node_id && self.has_local {
+            return true;
+        }
         self.gossip
             .get_node(&target)
             .is_some_and(|state| state.status == NodeStatus::Alive)
@@ -335,9 +349,9 @@ impl HintDelivery {
     /// Brings `target` to the upload `upload_id` as its replicas hold it.
     ///
     /// The upload lives while a write quorum of either generation holds it
-    /// ([`crate::rebalance::MultipartTransfer::standing`]). A target holding
-    /// a session of a live upload needs nothing; one lacking it gets it from
-    /// this node, or from a replica holding it ([`crate::rebalance::MultipartTransfer::bring_to`]).
+    /// ([`crate::rebalance::MultipartTransfer::standing`]). Its parts are
+    /// reconciled even when the target has an Open session: a refused part
+    /// must not be acknowledged merely because session creation succeeded.
     /// A closed upload — completed, its completion reaching the target as the
     /// object's own write, or aborted — leaves nothing to deliver, except a
     /// stale session the target still holds, which is aborted there: handed
@@ -352,17 +366,16 @@ impl HintDelivery {
             UploadStanding::Closed { stale } if stale.contains(&target) => {
                 match transfer.abort_stale(target, &hint.bucket, &hint.key, upload_id).await {
                     Ok(()) => Outcome::Delivered,
+                    Err(ClusterError::NoRoom(why)) => Outcome::NoRoom(why),
                     Err(e) => Outcome::Later(e.to_string()),
                 }
             }
             UploadStanding::Closed { .. } => Outcome::Superseded,
-            UploadStanding::Open { lacking, .. } if !lacking.contains(&target) => {
-                Outcome::Delivered
-            }
             UploadStanding::Open { .. } => {
                 match transfer.bring_to(&hint.bucket, &hint.key, upload_id, Some(&[target])).await {
                     UploadHandedOver::InStep { .. } => Outcome::Delivered,
                     UploadHandedOver::Gone => Outcome::Superseded,
+                    UploadHandedOver::NoRoom(why) => Outcome::NoRoom(why),
                     UploadHandedOver::Failed(why) | UploadHandedOver::Damaged(why) => {
                         Outcome::Later(why)
                     }
@@ -442,12 +455,13 @@ pub struct HintedHandoffManager {
     /// Hints handed to [`store`](Self::store) and not yet written.
     queue: Mutex<Queue>,
     /// The ticket of the last hint a written batch took care of.
-    written: AtomicU64,
+    written: Arc<AtomicU64>,
     /// The logs on disk. Whoever holds this writes the whole queue.
-    logs: tokio::sync::Mutex<HintLogs>,
+    logs: Arc<tokio::sync::Mutex<HintLogs>>,
+    disk_guard: Option<Arc<s4_core::storage::disk_guard::DiskGuard>>,
     /// Batches written, which is fsyncs made, for the tests to count.
     #[cfg(test)]
-    batches: AtomicU64,
+    batches: Arc<AtomicU64>,
 }
 
 /// Hints waiting for the writer, in the order they arrived.
@@ -481,11 +495,18 @@ impl HintedHandoffManager {
             config,
             rpc_client,
             queue: Mutex::new(Queue::default()),
-            written: AtomicU64::new(0),
-            logs: tokio::sync::Mutex::new(logs),
+            written: Arc::new(AtomicU64::new(0)),
+            logs: Arc::new(tokio::sync::Mutex::new(logs)),
+            disk_guard: None,
             #[cfg(test)]
-            batches: AtomicU64::new(0),
+            batches: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Charge the physical hint log against the same node budget as storage.
+    pub fn with_disk_guard(mut self, guard: Arc<s4_core::storage::disk_guard::DiskGuard>) -> Self {
+        self.disk_guard = Some(guard);
+        self
     }
 
     /// Notes that `hint.key` on `target` may be behind.
@@ -510,7 +531,7 @@ impl HintedHandoffManager {
             queue.issued
         };
 
-        let mut logs = self.logs.lock().await;
+        let logs = self.logs.clone().lock_owned().await;
         if self.written.load(Ordering::Acquire) >= ticket {
             // A batch written while this store waited already held its hint.
             return;
@@ -524,13 +545,26 @@ impl HintedHandoffManager {
         for (target, hint) in batch {
             by_target.entry(target).or_default().push(hint);
         }
-        for (target, hints) in by_target {
-            let appended = logs.append(target, &hints, &self.config, Append::New).await;
-            self.publish(target, &appended, &logs);
-        }
+        // The task owns the log lock and its permit through fsync. Dropping
+        // a caller cannot expose a half-written append to delivery/expiration.
+        let config = self.config.clone();
+        let rpc_client = self.rpc_client.clone();
+        let guard = self.disk_guard.clone();
+        let written = self.written.clone();
         #[cfg(test)]
-        self.batches.fetch_add(1, Ordering::Relaxed);
-        self.written.store(last, Ordering::Release);
+        let batches = self.batches.clone();
+        let _ = tokio::spawn(async move {
+            let mut logs = logs;
+            for (target, hints) in by_target {
+                let appended =
+                    logs.append(target, &hints, &config, Append::New, guard.as_ref()).await;
+                publish_append(&config, &rpc_client, target, &appended, &logs);
+            }
+            #[cfg(test)]
+            batches.fetch_add(1, Ordering::Relaxed);
+            written.store(last, Ordering::Release);
+        })
+        .await;
     }
 
     /// [`store`](Self::store) on a task of its own, for a caller that must not
@@ -538,29 +572,6 @@ impl HintedHandoffManager {
     pub fn store_in_background(self: &Arc<Self>, target: NodeId, hint: HintEntry) {
         let this = Arc::clone(self);
         tokio::spawn(async move { this.store(target, hint).await });
-    }
-
-    fn publish(&self, target: NodeId, appended: &Appended, logs: &HintLogs) {
-        let peer = self.rpc_client.peer_label(target);
-        record_hints_stored(appended.stored);
-        if appended.full > 0 {
-            record_hints_dropped(HintDropReason::Full, appended.full);
-            warn!(
-                %peer,
-                dropped = appended.full,
-                limit = self.config.max_hints_size,
-                "hint log for the peer is full, hints dropped"
-            );
-        }
-        if let Some(e) = &appended.error {
-            error!(
-                %peer,
-                lost = appended.lost,
-                error = %e,
-                "could not write hints; their keys are left to anti-entropy"
-            );
-        }
-        set_hints_pending(&peer, logs.pending(target));
     }
 
     /// Removes every segment whose newest hint has outlived the TTL, counting
@@ -770,7 +781,7 @@ impl HintedHandoffManager {
                         "hint not delivered: the replicas disagree about the key; it is left to read repair and anti-entropy"
                     );
                 }
-                Outcome::Later(reason) => {
+                Outcome::NoRoom(reason) | Outcome::Later(reason) => {
                     why_later.get_or_insert(reason);
                     later.push(hint.clone());
                 }
@@ -789,46 +800,54 @@ impl HintedHandoffManager {
             return stopped.map_or(Ok(()), |(_, e)| Err(e));
         }
 
-        let mut logs = self.logs.lock().await;
-        if !later.is_empty() {
-            let carried = logs.append(target, &later, &self.config, Append::CarriedOver).await;
-            if let Some(e) = carried.error {
-                // The segment stays whole, so nothing is lost; what did reach
-                // the new segment is delivered twice, which is harmless, and
-                // the counts are off by as much. So it is after a carry-over
-                // whose old segment could not be removed below.
-                set_hints_pending(&peer, logs.pending(target));
-                return Err(e.into());
+        let logs = self.logs.clone();
+        let config = self.config.clone();
+        let guard = self.disk_guard.clone();
+        tokio::spawn(async move {
+            let mut logs = logs.lock_owned().await;
+            if !later.is_empty() {
+                let carried =
+                    logs.append(target, &later, &config, Append::CarriedOver, guard.as_ref()).await;
+                if let Some(e) = carried.error {
+                    // The segment stays whole, so nothing is lost; what did reach
+                    // the new segment is delivered twice, which is harmless, and
+                    // the counts are off by as much. So it is after a carry-over
+                    // whose old segment could not be removed below.
+                    set_hints_pending(&peer, logs.pending(target));
+                    return Err(e.into());
+                }
+                debug!(
+                    %peer,
+                    waiting = later.len(),
+                    reason = why_later.as_deref().unwrap_or("the target stopped answering"),
+                    "hints that cannot be settled now carried over to the next pass"
+                );
             }
-            debug!(
-                %peer,
-                waiting = later.len(),
-                reason = why_later.as_deref().unwrap_or("the target stopped answering"),
-                "hints that cannot be settled now carried over to the next pass"
-            );
-        }
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        record_hints_delivered(counts.delivered);
-        record_hints_dropped(HintDropReason::Expired, counts.expired);
-        record_hints_dropped(HintDropReason::Superseded, counts.superseded);
-        record_hints_dropped(HintDropReason::Rejected, counts.rejected);
-        record_hints_dropped(HintDropReason::Ambiguous, counts.ambiguous);
-        if let Some(log) = logs.targets.get_mut(&target) {
-            log.segments.remove(&seq);
-            set_hints_pending(&peer, log.pending());
-            if log.segments.is_empty() {
-                let _ = tokio::fs::remove_dir(&log.dir).await;
-                logs.targets.remove(&target);
+            match tokio::fs::remove_file(&path).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
-        }
-        if counts.delivered > 0 {
-            debug!(%peer, delivered = counts.delivered, "hints delivered");
-        }
-        stopped.map_or(Ok(()), |(_, e)| Err(e))
+            record_hints_delivered(counts.delivered);
+            record_hints_dropped(HintDropReason::Expired, counts.expired);
+            record_hints_dropped(HintDropReason::Superseded, counts.superseded);
+            record_hints_dropped(HintDropReason::Rejected, counts.rejected);
+            record_hints_dropped(HintDropReason::Ambiguous, counts.ambiguous);
+            if let Some(log) = logs.targets.get_mut(&target) {
+                log.segments.remove(&seq);
+                set_hints_pending(&peer, log.pending());
+                if log.segments.is_empty() {
+                    let _ = tokio::fs::remove_dir(&log.dir).await;
+                    logs.targets.remove(&target);
+                }
+            }
+            if counts.delivered > 0 {
+                debug!(%peer, delivered = counts.delivered, "hints delivered");
+            }
+            stopped.map_or(Ok(()), |(_, e)| Err(e))
+        })
+        .await
+        .map_err(|e| ClusterError::Io(io::Error::other(e)))?
     }
 
     /// The nodes this node keeps hints for: on disk, or handed to
@@ -1047,6 +1066,7 @@ impl HintLogs {
         hints: &[HintEntry],
         config: &HintedHandoffConfig,
         mode: Append,
+        guard: Option<&Arc<s4_core::storage::disk_guard::DiskGuard>>,
     ) -> Appended {
         let log = self
             .targets
@@ -1056,15 +1076,6 @@ impl HintLogs {
         let Some(first) = hints.iter().map(|hint| hint.created_at).min() else {
             return appended;
         };
-
-        if mode == Append::CarriedOver || log.wants_new_segment(first, config.segment_span_millis())
-        {
-            if let Err(e) = log.start_segment().await {
-                appended.lost = hints.len() as u64;
-                appended.error = Some(e);
-                return appended;
-            }
-        }
 
         let mut buf = Vec::new();
         let mut added = Segment::empty();
@@ -1089,6 +1100,48 @@ impl HintLogs {
             return appended;
         }
 
+        let permit = match guard
+            .map(|guard| {
+                guard.admit(
+                    s4_core::storage::disk_guard::WriteKind::Internal,
+                    buf.len() as u64,
+                )
+            })
+            .transpose()
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                let no_room = matches!(
+                    error,
+                    s4_core::storage::disk_guard::AdmissionError::InsufficientSpace { .. }
+                );
+                if no_room {
+                    metrics::counter!("s4_disk_write_refused_total", "path" => "hint").increment(1);
+                }
+                appended.lost = added.entries;
+                appended.error = Some(io::Error::new(
+                    if no_room {
+                        io::ErrorKind::StorageFull
+                    } else {
+                        io::ErrorKind::Other
+                    },
+                    error,
+                ));
+                return appended;
+            }
+        };
+        if mode == Append::CarriedOver || log.wants_new_segment(first, config.segment_span_millis())
+        {
+            if let Err(e) = log.start_segment().await {
+                if let Some(permit) = permit {
+                    permit.rolled_back();
+                }
+                appended.lost = hints.len() as u64;
+                appended.error = Some(e);
+                return appended;
+            }
+        }
+
         let Some(seq) = log.open_seq() else {
             appended.lost += added.entries;
             appended.error = Some(io::Error::other("no open hint segment"));
@@ -1102,6 +1155,10 @@ impl HintLogs {
             Ok(()) => {
                 if let Some(segment) = log.segments.get_mut(&seq) {
                     segment.merge(&added);
+                }
+                if let Some(permit) = permit {
+                    permit.record_written(buf.len() as u64);
+                    permit.complete();
                 }
                 appended.stored = added.entries;
             }
@@ -1276,6 +1333,35 @@ async fn sync_dir(dir: &Path) {
     }
 }
 
+fn publish_append(
+    config: &HintedHandoffConfig,
+    rpc_client: &NodeClient,
+    target: NodeId,
+    appended: &Appended,
+    logs: &HintLogs,
+) {
+    let peer = rpc_client.peer_label(target);
+    record_hints_stored(appended.stored);
+    if appended.full > 0 {
+        record_hints_dropped(HintDropReason::Full, appended.full);
+        warn!(
+            %peer,
+            dropped = appended.full,
+            limit = config.max_hints_size,
+            "hint log for the peer is full, hints dropped"
+        );
+    }
+    if let Some(e) = &appended.error {
+        error!(
+            %peer,
+            lost = appended.lost,
+            error = %e,
+            "could not write hints; their keys are left to anti-entropy"
+        );
+    }
+    set_hints_pending(&peer, logs.pending(target));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,6 +1399,29 @@ mod tests {
 
     fn hint(key: &str) -> HintEntry {
         HintEntry::written("bucket", key, hlc(10))
+    }
+
+    #[tokio::test]
+    async fn disk_admission_refuses_hint_log_before_allocation_and_preserves_old_records() {
+        let metrics = TestMetrics::install();
+        let dir = tempfile::tempdir().unwrap();
+        let (guard, source) = crate::coordinator::test_pool::controlled_disk().await;
+        let manager = manager(config(dir.path())).with_disk_guard(guard.clone());
+        let saved = hint("saved");
+        manager.store(NodeId(42), saved.clone()).await;
+        let files = segment_files(&config(dir.path()), 42);
+        let bytes = std::fs::read(&files[0]).unwrap();
+        source.0.store(0, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        manager.store(NodeId(42), hint("not-saved")).await;
+        assert_eq!(manager.pending(NodeId(42)).await, 1);
+        assert_eq!(read_log(&config(dir.path()), 42), [saved]);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), bytes);
+        assert_eq!(
+            metrics.value("s4_disk_write_refused_total", &[("path", "hint")]),
+            Some(1.0)
+        );
+        assert_eq!(metrics.value(STORED, &[]), Some(1.0));
     }
 
     #[test]
@@ -2635,6 +2744,46 @@ mod tests {
         assert_eq!(metrics.value(PENDING, &[("peer", "node-42")]), Some(0.0));
         assert!(segment_files(&config(tmp.path()), 42).is_empty());
         assert_hints_add_up(&metrics);
+    }
+
+    #[tokio::test]
+    async fn disk_admission_carry_over_refusal_leaves_original_segment_until_new_file_is_durable() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::start(29150, 1).await;
+        let source = ScriptedSource::answering(NewestVersion::Copy {
+            hlc: at(20),
+            etag: EtagRank::NONE,
+            node: NodeId(7),
+            confirmed: true,
+        })
+        .with_copy(copy(b"version 20", at(20)));
+        source.unanswered.lock().unwrap().insert("stuck".into());
+        let (manager, delivery) = delivering(dir.path(), target.state.clone(), source.clone());
+        let (guard, capacity) = crate::coordinator::test_pool::controlled_disk().await;
+        let manager = Arc::try_unwrap(manager).ok().unwrap().with_disk_guard(guard.clone());
+        manager.store(TARGET, HintEntry::written("bucket", "stuck", at(20))).await;
+        manager.store(TARGET, HintEntry::written("bucket", "free", at(20))).await;
+        let files = segment_files(&config(dir.path()), 42);
+        let saved = std::fs::read(&files[0]).unwrap();
+        capacity.0.store(0, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        manager.deliver(&delivery).await;
+        assert_eq!(segment_files(&config(dir.path()), 42), files);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), saved);
+        assert_eq!(manager.pending(TARGET).await, 2);
+        assert_eq!(
+            target.copy_of("free").await,
+            Some((20, b"version 20".to_vec()))
+        );
+        capacity.0.store(12 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        source.unanswered.lock().unwrap().clear();
+        manager.deliver(&delivery).await;
+        assert_eq!(manager.pending(TARGET).await, 0);
+        assert_eq!(
+            target.copy_of("stuck").await,
+            Some((20, b"version 20".to_vec()))
+        );
     }
 
     /// Hints of a segment expire a few at a time. While the rest cannot be

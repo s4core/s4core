@@ -232,6 +232,7 @@ async fn readiness_waits_for_local_bucket_config_adoption() {
 impl Reported {
     fn health() -> ClusterHealthStatus {
         ClusterHealthStatus {
+            disk: Vec::new(),
             status: HealthLevel::Degraded,
             nodes_total: 3,
             nodes_alive: 2,
@@ -697,4 +698,112 @@ async fn readiness_observes_the_actual_iam_adoption_gate() {
     assert_readiness(&state, Some("iam_adoption_pending")).await;
     gate.open();
     assert_readiness(&state, None).await;
+}
+
+struct DiskSource {
+    free: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl s4_core::storage::capacity::CapacitySource for DiskSource {
+    fn measure(
+        &self,
+    ) -> Result<s4_core::storage::capacity::DiskCapacity, s4_core::storage::capacity::CapacityError>
+    {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        if self.failed.load(SeqCst) {
+            return Err(s4_core::storage::capacity::CapacityError::Measurement(
+                "offline".into(),
+            ));
+        }
+        Ok(s4_core::storage::capacity::DiskCapacity {
+            total_bytes: 1000,
+            available_bytes: self.free.load(SeqCst),
+        })
+    }
+}
+#[tokio::test]
+async fn disk_health_is_a_saved_snapshot_in_single_and_cluster_modes_and_still_requires_admin() {
+    use s4_core::storage::disk_guard::{DiskGuard, DiskGuardConfig};
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+    let source = Arc::new(DiskSource {
+        free: 900.into(),
+        failed: false.into(),
+        calls: 0.into(),
+    });
+    let guard = Arc::new(
+        DiskGuard::new(
+            DiskGuardConfig::new(0.7, 0.0, 100, Duration::from_secs(1)).unwrap(),
+            source.clone(),
+        )
+        .unwrap(),
+    );
+    let (state, _dir) = single_node().await;
+    let state = state.with_disk_guard(guard.clone());
+    let admin = token(&state, "admin").await;
+    let reader = token(&state, "viewer").await;
+    assert_eq!(
+        get(&state, &reader, "/node/health").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, unknown) = get(&state, &admin, "/node/health").await;
+    assert_eq!(unknown["disk"]["measured"], false);
+    for field in [
+        "total_bytes",
+        "available_bytes",
+        "reserve_bytes",
+        "sample_age_ms",
+    ] {
+        assert!(unknown["disk"][field].is_null(), "{field}: {unknown}");
+    }
+    assert_eq!(source.calls.load(SeqCst), 0, "health did filesystem I/O");
+    guard.refresh().await.unwrap();
+    for cluster in [false, true] {
+        let state = if cluster {
+            state.clone().with_cluster_admin_service(Arc::new(Reported))
+        } else {
+            state.clone()
+        };
+        source.free.store(99, SeqCst);
+        guard.refresh().await.unwrap();
+        let (_, full) = get(&state, &admin, "/node/health").await;
+        assert_eq!(full["status"], "degraded");
+        assert_eq!(full["node"]["status"], "alive");
+        assert_eq!(full["disk"]["state"], "full");
+        assert_eq!(full["disk"]["total_bytes"], 1000);
+        assert_eq!(full["disk"]["available_bytes"], 99);
+        assert_eq!(full["disk"]["reserve_bytes"], 100);
+        assert_eq!(full["disk"]["measured"], true);
+        assert_eq!(full["disk"]["stale"], false);
+        source.failed.store(true, SeqCst);
+        assert!(guard.refresh().await.is_err());
+        let calls = source.calls.load(SeqCst);
+        let (_, stale) = get(&state, &admin, "/node/health").await;
+        assert_eq!(stale["disk"]["state"], "full");
+        assert_eq!(stale["disk"]["available_bytes"], 99);
+        assert_eq!(stale["disk"]["stale"], true);
+        assert_eq!(stale["disk"]["last_attempt_succeeded"], false);
+        assert_eq!(source.calls.load(SeqCst), calls);
+        // The handler itself never waits for storage, even while writes hold it.
+        let _write = state.storage.write().await;
+        let principal = s4_features::iam::AdminPrincipal {
+            user_id: "admin".into(),
+            username: "admin".into(),
+            role: Role::SuperUser,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            s4_api::handlers::admin_cluster::node_health(
+                axum::extract::State(state.clone()),
+                axum::Extension(principal),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.0["disk"]["state"], "full");
+        source.failed.store(false, SeqCst);
+    }
 }

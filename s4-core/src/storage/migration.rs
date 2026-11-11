@@ -54,12 +54,10 @@ impl BitcaskStorageEngine {
         }
         let metadata = metadata.to_path_buf();
         let (configs, has_legacy) = tokio::task::spawn_blocking(move || {
-            let db = fjall::Database::builder(&metadata)
-                .open()
-                .map_err(|e| StorageError::Database(e.to_string()))?;
+            let db = fjall::Database::builder(&metadata).open().map_err(StorageError::from)?;
             let open = |name: &str| {
                 db.keyspace(name, fjall::KeyspaceCreateOptions::default)
-                    .map_err(|e| StorageError::Database(e.to_string()))
+                    .map_err(StorageError::from)
             };
             let pending = db.keyspace_exists(super::index::CLUSTER_META_KEYSPACE)
                 && open(super::index::CLUSTER_META_KEYSPACE)?
@@ -70,7 +68,7 @@ impl BitcaskStorageEngine {
                 let single = db.keyspace_exists(super::index::CLUSTER_META_KEYSPACE)
                     && open(super::index::CLUSTER_META_KEYSPACE)?
                         .contains_key(super::index::LAST_OPEN_SINGLE_KEY)
-                        .map_err(|e| StorageError::Database(e.to_string()))?;
+                        .map_err(StorageError::from)?;
                 if !single {
                     return Ok((Vec::new(), pending));
                 }
@@ -86,9 +84,7 @@ impl BitcaskStorageEngine {
             // obsolete configurations and point at blobs compaction removed.
             let legacy_source = if db.keyspace_exists("index")
                 && (!db.keyspace_exists("objects")
-                    || open("objects")?
-                        .is_empty()
-                        .map_err(|e| StorageError::Database(e.to_string()))?)
+                    || open("objects")?.is_empty().map_err(StorageError::from)?)
             {
                 Some(open("index")?)
             } else {
@@ -109,9 +105,7 @@ impl BitcaskStorageEngine {
                 let ks = open(name)?;
                 if name != "buckets" {
                     for guard in ks.prefix(&versioning_prefix) {
-                        let (key, value) = guard
-                            .into_inner()
-                            .map_err(|e| StorageError::Database(e.to_string()))?;
+                        let (key, value) = guard.into_inner().map_err(StorageError::from)?;
                         let full_key = std::str::from_utf8(&key)
                             .map_err(|e| StorageError::Serialization(e.to_string()))?;
                         let record: IndexRecord = bincode::deserialize(&value)
@@ -125,8 +119,7 @@ impl BitcaskStorageEngine {
                     continue;
                 }
                 for guard in ks.iter() {
-                    let (key, value) =
-                        guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+                    let (key, value) = guard.into_inner().map_err(StorageError::from)?;
                     let full_key = format!(
                         "{restore}{}",
                         std::str::from_utf8(&key)
@@ -138,7 +131,7 @@ impl BitcaskStorageEngine {
                             // existing bucket entry, including its delete.
                             if legacy
                                 .contains_key(full_key.as_bytes())
-                                .map_err(|e| StorageError::Database(e.to_string()))?
+                                .map_err(StorageError::from)?
                             {
                                 continue;
                             }

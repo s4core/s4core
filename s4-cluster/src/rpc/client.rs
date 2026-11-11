@@ -179,6 +179,12 @@ struct CachedConnection {
 
 impl NodeClient {
     /// Create a new client pool.
+    /// Latest independently aged disk announcement; transport liveness is unchanged.
+    pub fn node_disk_state(&self, node: NodeId) -> Option<crate::gossip::NodeDiskReport> {
+        crate::gossip::ClusterMembershipQuery::node_disk_state(self.gossip.as_ref(), node)
+    }
+
+    /// Create a client using the node's membership and connection settings.
     pub fn new(gossip: Arc<GossipHandle>, config: NodeClientConfig) -> Self {
         Self {
             connections: DashMap::new(),
@@ -945,6 +951,15 @@ impl NodeClient {
                     return Ok(response.into_inner());
                 }
                 Err(status) => {
+                    // A refusal of a poisoned index: answered, not lost, so
+                    // neither retried nor a reason to drop the connection.
+                    if crate::rpc::is_index_poisoned_status(&status) {
+                        call.finish(PeerOutcome::Error);
+                        return Err(RetryFailure::Rpc {
+                            attempts: attempt + 1,
+                            status: Box::new(status),
+                        });
+                    }
                     if !is_retryable(&status) || attempt == self.config.max_retries {
                         // Evict bad connections on transport errors.
                         if is_connection_error(&status) {
@@ -1138,7 +1153,9 @@ pub async fn probe_node_identity(
 
 /// Preserve an admission refusal so callers cannot turn it into hinted repair.
 fn rpc_status_error(message: String, status: &Status) -> ClusterError {
-    if status.code() == tonic::Code::FailedPrecondition {
+    if crate::rpc::is_index_poisoned_status(status) {
+        ClusterError::IndexPoisoned(status.message().to_string())
+    } else if status.code() == tonic::Code::FailedPrecondition {
         ClusterError::ReplicaFenced(message)
     } else {
         ClusterError::Rpc(message)
@@ -1373,6 +1390,29 @@ mod tests {
                 "the unary path must still carry everything below the threshold"
             )
         };
+    }
+
+    /// A replica's refusal of a poisoned index is answered, not lost: it is
+    /// not taken for a dropped connection, a fencing or data loss.
+    #[test]
+    fn a_poisoned_replica_refusal_is_recognised_and_not_a_lost_connection() {
+        let status = crate::rpc::index_poisoned_status("index poisoned".into());
+        assert!(crate::rpc::is_index_poisoned_status(&status));
+        assert!(!crate::rpc::is_index_poisoned_status(&Status::unavailable(
+            "down"
+        )));
+        assert!(matches!(
+            rpc_status_error("write".into(), &status),
+            ClusterError::IndexPoisoned(message) if message == "index poisoned"
+        ));
+        assert!(matches!(
+            rpc_status_error("write".into(), &Status::unavailable("down")),
+            ClusterError::Rpc(_)
+        ));
+        // The server side produces exactly that status.
+        let error = ClusterError::from_storage(s4_core::StorageError::IndexPoisoned);
+        assert!(error.is_index_poisoned());
+        assert!(!error.to_string().contains("no room"));
     }
 
     #[test]

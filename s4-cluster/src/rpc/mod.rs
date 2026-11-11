@@ -54,3 +54,95 @@ pub const STREAMING_THRESHOLD: usize = 8 * 1024 * 1024;
 
 /// Default chunk size for streaming transfers (256 KB).
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Metadata key of a refusal a replica gives with a status rather than an
+/// answer, so that the caller can tell it from a lost connection.
+pub const REFUSAL_METADATA: &str = "x-s4-refusal";
+/// [`REFUSAL_METADATA`] of a node whose metadata index is poisoned.
+pub const REFUSAL_INDEX_POISONED: &str = "index-poisoned";
+
+/// UNAVAILABLE with the machine-readable reason of a poisoned index.
+pub fn index_poisoned_status(message: String) -> tonic::Status {
+    let mut status = tonic::Status::unavailable(message);
+    status.metadata_mut().insert(
+        REFUSAL_METADATA,
+        tonic::metadata::MetadataValue::from_static(REFUSAL_INDEX_POISONED),
+    );
+    status
+}
+
+/// Whether a status is a peer's refusal because its index is poisoned: it
+/// is answered at once and not retried; the peer stays connected.
+pub fn is_index_poisoned_status(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && status
+            .metadata()
+            .get(REFUSAL_METADATA)
+            .is_some_and(|value| value.as_bytes() == REFUSAL_INDEX_POISONED.as_bytes())
+}
+
+#[cfg(test)]
+mod disk_wire_compatibility {
+    use super::proto;
+    use prost::Message;
+    // Independent pre-NoRoom schema, not a Default of the new generated type.
+    #[derive(Clone, PartialEq, Message)]
+    struct OldWriteReply {
+        #[prost(bool, tag = "1")]
+        success: bool,
+        #[prost(string, tag = "2")]
+        error: String,
+        #[prost(uint64, tag = "3")]
+        local_sequence: u64,
+        #[prost(bool, tag = "4")]
+        epoch_mismatch: bool,
+        #[prost(message, optional, tag = "5")]
+        superseded_by: Option<proto::HybridTimestamp>,
+        #[prost(bool, tag = "6")]
+        stage_fenced: bool,
+        #[prost(bool, tag = "7")]
+        lease_fenced: bool,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct OldHintReply {
+        #[prost(bool, tag = "1")]
+        accepted: bool,
+        #[prost(string, tag = "2")]
+        error: String,
+    }
+    #[test]
+    fn disk_admission_protobuf_old_schema_and_new_field_interoperate_without_protocol_bump() {
+        let old = OldWriteReply {
+            success: false,
+            error: "legacy refusal".into(),
+            ..Default::default()
+        };
+        let upgraded = proto::WriteBlobResponse::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert!(!upgraded.no_room);
+        let new = proto::WriteBlobResponse {
+            no_room: true,
+            error: "space".into(),
+            ..Default::default()
+        };
+        let legacy = OldWriteReply::decode(new.encode_to_vec().as_slice()).unwrap();
+        assert!(
+            !legacy.success
+                && !legacy.stage_fenced
+                && !legacy.lease_fenced
+                && !legacy.epoch_mismatch
+                && legacy.superseded_by.is_none()
+        );
+        let hint = proto::HintResponse {
+            no_room: true,
+            error: "space".into(),
+            ..Default::default()
+        };
+        assert!(!OldHintReply::decode(hint.encode_to_vec().as_slice()).unwrap().accepted);
+        let old = OldHintReply {
+            accepted: false,
+            error: "old".into(),
+        };
+        assert!(!proto::HintResponse::decode(old.encode_to_vec().as_slice()).unwrap().no_room);
+        assert_eq!(crate::protocol::PROTOCOL_VERSION, 9);
+    }
+}

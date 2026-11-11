@@ -14,22 +14,47 @@
 
 //! Volume compaction — reclaims dead space from append-only volume files.
 //!
-//! The compactor scans volume files, identifies dead blobs (those with no
-//! matching DedupEntry), copies live blobs to new volumes, atomically updates
-//! IndexRecords and  DedupEntries via fjall batch writes, then safely deletes
-//! old volumes.
+//! Volumes are immutable once sealed: the writer goes on in a new volume after
+//! every start, and compaction seals the active one before it reclaims it. A
+//! sealed volume is reclaimed whole, never rewritten in place:
+//!
+//! 1. Its live blobs are copied to the active volume within a budget admitted
+//!    before the first copy ([`DiskGuard::admit_compaction`]): the copies,
+//!    their journal growth and new files, leaving half the reserve free. A
+//!    volume the budget does not cover is skipped, not started.
+//! 2. The copies are synced to disk.
+//! 3. Under the index's relocation barrier the volume is retired: from then on
+//!    a commit that names one of its locations names the copy instead, and a
+//!    read opens the copy.
+//! 4. The references to the volume are re-read and, under the barrier again,
+//!    moved to the copies in one atomic, durable batch.
+//! 5. Only when no reference to the volume is left is it removed, the
+//!    directory synced after the rename and after the removal.
+//!
+//! A failure or a cancellation before step 5 keeps the source volume; copies
+//! already written are dead data the next run reclaims. A poisoned index stops
+//! the run at once.
 
 use s4_core::error::StorageError;
+use s4_core::storage::disk_guard::DiskGuard;
 use s4_core::storage::{
-    BatchAction, BatchOp, Deduplicator, IndexDb, JournalEventType, KeyspaceId, MetadataJournal,
-    VolumeReader, VolumeWriter,
+    sync_directory, BatchAction, BatchOp, CompactionBudget, Deduplicator, IndexDb, JournalEntry,
+    JournalEventType, KeyspaceId, MetadataJournal, VolumeReader, VolumeWriter,
 };
-use s4_core::types::{BlobId, BlobRefEntry, CompositeManifest};
+use s4_core::types::{BlobHeader, BlobId, BlobRefEntry, CompositeManifest, IndexRecord};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+
+/// Room allowed for each volume file a copy may create, beyond its bytes:
+/// file-system block rounding and the file's own metadata.
+const FILE_ALLOWANCE: u64 = CompactionBudget::FILE_CREATION_BYTES;
+
+/// Operations per commit when compaction removes the entries nothing names.
+const PURGE_BATCH: usize = 10_000;
 
 /// Configuration for the compaction process.
 #[derive(Debug, Clone)]
@@ -57,6 +82,28 @@ pub struct CompactionConfig {
     pub max_volume_size: u64,
     /// Whether to perform a dry run (report only, don't compact).
     pub dry_run: bool,
+    /// How long after sealing the active volume compaction waits before it
+    /// reads which of its blobs are live: a write that put its blob there
+    /// just before the seal commits its record meanwhile.
+    pub seal_settle: Duration,
+    /// Testing only: stop a volume's compaction at this point, as a crash
+    /// would, to check what a restart finds on disk.
+    #[doc(hidden)]
+    pub crash_point: Option<CrashPoint>,
+}
+
+/// Where a test stops a volume's compaction ([`CompactionConfig::crash_point`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// The copies are written, not yet synced.
+    Copied,
+    /// The copies are synced; nothing names them.
+    Synced,
+    /// The references name the copies; the source is still in place.
+    Published,
+    /// The source is renamed to `.compacted`, not yet removed.
+    Renamed,
 }
 
 impl Default for CompactionConfig {
@@ -69,6 +116,8 @@ impl Default for CompactionConfig {
             compact_journal: true,
             max_volume_size: 1024 * 1024 * 1024, // 1GB
             dry_run: false,
+            seal_settle: Duration::from_secs(5),
+            crash_point: None,
         }
     }
 }
@@ -120,6 +169,19 @@ pub struct CompactionResult {
     pub target_volume_id: Option<u32>,
 }
 
+/// A volume skipped because its copies would not leave half the reserve free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoomSkip {
+    /// The volume skipped.
+    pub volume_id: u32,
+    /// Physical growth its compaction needs: copies, journal, new files.
+    pub required: u64,
+    /// Free bytes after outstanding allocations at the decision.
+    pub available: u64,
+    /// Bytes compaction must leave free: half the reserve.
+    pub kept: u64,
+}
+
 /// Aggregate statistics for a compaction run.
 #[derive(Debug, Clone, Default)]
 pub struct CompactionStats {
@@ -129,6 +191,13 @@ pub struct CompactionStats {
     pub volumes_compacted: u64,
     /// Volumes skipped (below threshold).
     pub volumes_skipped: u64,
+    /// Volumes skipped because their compaction would not leave half the
+    /// reserve free; the first of them, as an example, in `no_room`.
+    pub volumes_skipped_no_room: u64,
+    /// The first volume skipped for room in this run.
+    pub no_room: Option<NoRoomSkip>,
+    /// Volumes deferred because the disk could not be measured.
+    pub volumes_deferred_unmeasured: u64,
     /// Total live blobs copied.
     pub total_live_blobs: u64,
     /// Total dead blobs removed.
@@ -137,6 +206,21 @@ pub struct CompactionStats {
     pub total_bytes_reclaimed: u64,
     /// Errors encountered (non-fatal).
     pub errors: u64,
+    /// Whether every candidate volume was reclaimed: no skip, deferral,
+    /// error or run limit. Only such a run clears the metadata journal.
+    pub complete: bool,
+}
+
+impl CompactionStats {
+    /// The one WARN line a run with volumes skipped for room deserves.
+    pub fn no_room_summary(&self) -> Option<String> {
+        let skip = self.no_room?;
+        Some(format!(
+            "Compaction skipped {} volume(s) for room: volume {} needs {} bytes beyond the {} \
+             bytes it must leave free (half the disk reserve), {} bytes are available",
+            self.volumes_skipped_no_room, skip.volume_id, skip.required, skip.kept, skip.available
+        ))
+    }
 }
 
 /// Per-volume fragmentation analysis.
@@ -156,6 +240,34 @@ pub struct VolumeAnalysis {
     pub dead_count: u64,
     /// Fragmentation ratio (dead_bytes / total_bytes).
     pub fragmentation: f64,
+    /// Whether the scan read every blob up to the end of the file. A volume
+    /// read only in part is never compacted: what follows may be live.
+    pub read_to_end: bool,
+}
+
+/// One live blob of a volume: where it is, how large, and who names it.
+struct LiveBlob {
+    offset: u64,
+    bytes: u64,
+}
+
+/// The references to one volume found outside the barrier.
+#[derive(Default)]
+struct References {
+    records: Vec<(KeyspaceId, String, IndexRecord)>,
+    dedup: Vec<[u8; 32]>,
+    blob_refs: Vec<BlobId>,
+    /// A record or live entry names an offset that was not copied.
+    unmoved: Option<String>,
+}
+
+/// Why a volume was not reclaimed this run.
+enum Outcome {
+    Reclaimed(CompactionResult),
+    NoRoom(NoRoomSkip),
+    Unmeasured,
+    Readers,
+    Kept(String),
 }
 
 /// The volume compactor.
@@ -169,9 +281,24 @@ pub struct VolumeCompactor {
     volume_writer: Arc<RwLock<VolumeWriter>>,
     config: CompactionConfig,
     journal: Option<Arc<MetadataJournal>>,
+    disk_guard: Option<Arc<DiskGuard>>,
+}
+
+fn crash(at: CrashPoint) -> StorageError {
+    StorageError::InvalidOperation {
+        operation: "compaction".into(),
+        reason: format!("stopped at {at:?}"),
+    }
 }
 
 impl VolumeCompactor {
+    fn stop_at(&self, point: CrashPoint) -> Result<(), StorageError> {
+        match self.config.crash_point {
+            Some(at) if at == point => Err(crash(at)),
+            _ => Ok(()),
+        }
+    }
+
     /// Creates a new compactor.
     pub fn new(
         volumes_dir: PathBuf,
@@ -187,6 +314,7 @@ impl VolumeCompactor {
             volume_writer,
             config,
             journal: None,
+            disk_guard: None,
         }
     }
 
@@ -200,6 +328,18 @@ impl VolumeCompactor {
         self
     }
 
+    /// The same compactor, admitting its growth through the node's disk
+    /// guard: each volume's copies must leave half the reserve free. Without
+    /// one (an engine without admission) nothing is refused for room.
+    pub fn with_disk_guard(mut self, guard: Option<Arc<DiskGuard>>) -> Self {
+        self.disk_guard = guard;
+        self
+    }
+
+    fn volume_path(&self, volume_id: u32) -> PathBuf {
+        self.volumes_dir.join(format!("volume_{volume_id:06}.dat"))
+    }
+
     /// Runs a full compaction cycle.
     ///
     /// 1. Discovers all volume files
@@ -207,237 +347,255 @@ impl VolumeCompactor {
     /// 3. Compacts volumes above the threshold
     ///
     /// Fast-path: if both dedup and blob_ref indices are empty (no live data
-    /// exists anywhere), non-active volumes are deleted outright.
+    /// exists anywhere), sealed volumes are removed outright.
     ///
-    /// Returns aggregate statistics.
+    /// # Errors
+    ///
+    /// [`StorageError::IndexPoisoned`] stops the run wherever it is found:
+    /// nothing more is written, the journal is not cleared.
     pub async fn run(&self) -> Result<CompactionStats, StorageError> {
-        let mut stats = CompactionStats::default();
+        let mut stats = CompactionStats {
+            complete: true,
+            ..Default::default()
+        };
+        let state = self.index_db.write_state().clone();
+        state.check()?;
+        if !self.config.dry_run {
+            self.remove_leftovers().await;
+        }
 
         // Step 1: Discover volume files
         let volume_ids = self.discover_volumes().await?;
         info!("Compactor: discovered {} volume files", volume_ids.len());
 
         // Step 1b: Purge orphaned dedup/blob_ref entries before building indices.
-        // This handles the case where objects were deleted but ref_count-based
-        // cleanup left stale entries (e.g., due to bugs or incomplete deletes).
-        // Running this first ensures the indices reflect only truly live data.
-        match self.purge_orphaned_refs().await {
-            Ok((dedup_purged, blob_ref_purged)) => {
-                if dedup_purged > 0 || blob_ref_purged > 0 {
-                    info!(
-                        "Compactor: orphan purge complete — {} dedup + {} blob_ref entries removed",
-                        dedup_purged, blob_ref_purged
-                    );
+        // A dry run changes nothing, this included.
+        if !self.config.dry_run {
+            match self.purge_orphaned_refs().await {
+                Ok((dedup_purged, blob_ref_purged)) => {
+                    if dedup_purged > 0 || blob_ref_purged > 0 {
+                        info!(
+                            "Compactor: orphan purge complete — {} dedup + {} blob_ref entries removed",
+                            dedup_purged, blob_ref_purged
+                        );
+                    }
                 }
-            }
-            Err(e) => {
-                warn!("Compactor: orphan purge failed (non-fatal): {}", e);
+                Err(e) if e.is_index_poisoned() => return Err(e),
+                Err(e) => {
+                    warn!("Compactor: orphan purge failed (non-fatal): {}", e);
+                    stats.complete = false;
+                }
             }
         }
 
-        // Step 2: Build dedup location index (volume_id, offset) -> content_hash
-        // This avoids O(n) dedup scan per blob
-        let mut dedup_index = self.build_dedup_index()?;
-        info!(
-            "Compactor: built dedup index with {} entries",
-            dedup_index.len()
-        );
+        let (mut dedup_index, mut blob_ref_index) = self.liveness().await?;
 
-        // Step 2b: Build blob_ref location index (volume_id, offset) -> Vec<BlobId>
-        // This tracks composite manifest blobs and segment blobs that may not
-        // have DedupEntry records (e.g., manifest blobs are only in BlobRefs).
-        let mut blob_ref_index = self.build_blob_ref_index()?;
-        info!(
-            "Compactor: built blob_ref index with {} entries",
-            blob_ref_index.len()
-        );
-
-        // Step 2c: Keep every blob a live record reaches, whatever the counts
-        // say. Without it the run stops: deciding liveness by counts alone is
-        // how a count that drifted low would cost a live object its bytes.
-        self.keep_reachable_blobs(&mut dedup_index, &mut blob_ref_index).await?;
-
-        // Step 3: Get current writer volume to skip it (it's being written to)
-        let current_volume_id = {
-            let writer = self.volume_writer.read().await;
-            writer.current_volume_id()
-        };
+        // Step 3: the volume being written is not sealed. Seal it when it is
+        // worth reclaiming; volumes below the writer's are sealed for good.
+        let mut current_volume_id = self.volume_writer.read().await.current_volume_id();
+        if !self.config.dry_run && volume_ids.contains(&current_volume_id) {
+            let analysis =
+                self.analyze_volume(current_volume_id, &dedup_index, &blob_ref_index).await?;
+            if self.worth_compacting(&analysis) {
+                if let Some(sealed) = self.volume_writer.write().await.seal().await? {
+                    info!("Compactor: sealed active volume {sealed} to reclaim it");
+                    tokio::time::sleep(self.config.seal_settle).await;
+                    (dedup_index, blob_ref_index) = self.liveness().await?;
+                }
+                current_volume_id = self.volume_writer.read().await.current_volume_id();
+            }
+        }
+        let sealed: Vec<u32> =
+            volume_ids.iter().copied().filter(|id| *id < current_volume_id).collect();
 
         // Fast-path: if BOTH indices are empty, no live data exists anywhere.
-        // All non-active volumes can be deleted outright without blob-level analysis.
         if dedup_index.is_empty() && blob_ref_index.is_empty() {
-            return self.purge_all_dead_volumes(&volume_ids, current_volume_id, &mut stats).await;
+            return self.purge_all_dead_volumes(&sealed, stats).await;
         }
 
         // Step 4: Analyze and compact
         let mut compacted = 0usize;
-        let mut hit_volume_limit = false;
         let max_per_run = self.config.max_volumes_per_run;
-        for &vol_id in &volume_ids {
-            if vol_id == current_volume_id {
-                debug!("Compactor: skipping active volume {}", vol_id);
+        for &vol_id in &sealed {
+            state.check()?;
+            stats.volumes_scanned += 1;
+            if self.index_db.relocations().has_readers_for(vol_id) {
+                stats.volumes_skipped += 1;
+                stats.complete = false;
                 continue;
             }
 
-            stats.volumes_scanned += 1;
-
-            match self.analyze_volume(vol_id, &dedup_index, &blob_ref_index).await {
-                Ok(analysis) => {
-                    // A volume with non-zero file size but 0 total_bytes means
-                    // read_blob failed at offset 0.  Only safe to delete if NO
-                    // live index entry references this volume — otherwise bit-rot
-                    // or corruption could cause us to destroy live data.
-                    let should_compact = if analysis.total_bytes == 0
-                        && analysis.live_count == 0
-                        && analysis.dead_count == 0
-                    {
-                        let volume_path =
-                            self.volumes_dir.join(format!("volume_{:06}.dat", vol_id));
-                        let file_size =
-                            tokio::fs::metadata(&volume_path).await.map(|m| m.len()).unwrap_or(0);
-
-                        if file_size == 0 {
-                            false
-                        } else {
-                            // Check if ANY live index entry points to this volume.
-                            // If so, the volume has live data that we can't read
-                            // (bit-rot / corruption) — we must NOT delete it.
-                            let has_live_refs = dedup_index.keys().any(|(vid, _)| *vid == vol_id)
-                                || blob_ref_index.keys().any(|(vid, _)| *vid == vol_id);
-
-                            if has_live_refs {
-                                warn!(
-                                    "Compactor: volume {} has {} bytes on disk, 0 readable blobs, \
-                                     but live index entries reference it — NOT deleting \
-                                     (possible bit-rot / corruption, needs manual inspection)",
-                                    vol_id, file_size
-                                );
-                                false
-                            } else {
-                                warn!(
-                                    "Compactor: volume {} has {} bytes on disk but 0 readable blobs \
-                                     and no live index references — treating as dead",
-                                    vol_id, file_size
-                                );
-                                true
-                            }
-                        }
-                    } else {
-                        analysis.fragmentation >= self.config.fragmentation_threshold
-                            && analysis.dead_bytes >= self.config.min_dead_bytes
-                    };
-
-                    if should_compact {
-                        if self.config.dry_run {
-                            info!(
-                                "Compactor [DRY-RUN]: would compact volume {} \
-                                 (frag: {:.1}%, dead: {} bytes, live: {} blobs)",
-                                vol_id,
-                                analysis.fragmentation * 100.0,
-                                analysis.dead_bytes,
-                                analysis.live_count,
-                            );
-                            stats.volumes_skipped += 1;
-                        } else if analysis.total_bytes == 0
-                            && analysis.live_count == 0
-                            && analysis.dead_count == 0
-                        {
-                            // Unreadable orphan volume: no live index refs, no readable
-                            // blobs.  Delete directly — compact_volume() would also fail
-                            // to read any blobs and skip the deletion guard.
-                            let volume_path =
-                                self.volumes_dir.join(format!("volume_{:06}.dat", vol_id));
-                            let file_size = tokio::fs::metadata(&volume_path)
-                                .await
-                                .map(|m| m.len())
-                                .unwrap_or(0);
-                            let compacted_path = volume_path.with_extension("dat.compacted");
-                            match tokio::fs::rename(&volume_path, &compacted_path).await {
-                                Ok(()) => {
-                                    if let Err(e) = tokio::fs::remove_file(&compacted_path).await {
-                                        warn!(
-                                            "Compactor: failed to remove unreadable volume {}: {}",
-                                            vol_id, e
-                                        );
-                                        stats.errors += 1;
-                                    } else {
-                                        info!(
-                                            "Compactor: purged unreadable orphan volume {} ({} bytes)",
-                                            vol_id, file_size
-                                        );
-                                        stats.total_bytes_reclaimed += file_size;
-                                        stats.volumes_compacted += 1;
-                                        compacted += 1;
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Compactor: failed to rename unreadable volume {} for purge: {}",
-                                        vol_id, e
-                                    );
-                                    stats.errors += 1;
-                                }
-                            }
-                        } else {
-                            match self.compact_volume(vol_id, &dedup_index, &blob_ref_index).await {
-                                Ok(result) => {
-                                    info!(
-                                        "Compactor: compacted volume {} -> {}: \
-                                         {} live blobs copied, {} dead skipped, \
-                                         {} bytes reclaimed",
-                                        vol_id,
-                                        result.target_volume_id.unwrap_or(0),
-                                        result.live_blobs_copied,
-                                        result.dead_blobs_skipped,
-                                        result.bytes_reclaimed,
-                                    );
-                                    stats.total_live_blobs += result.live_blobs_copied;
-                                    stats.total_dead_blobs += result.dead_blobs_skipped;
-                                    stats.total_bytes_reclaimed += result.bytes_reclaimed;
-                                    stats.volumes_compacted += 1;
-                                    compacted += 1;
-                                }
-                                Err(e) => {
-                                    warn!("Compactor: failed to compact volume {}: {}", vol_id, e);
-                                    stats.errors += 1;
-                                }
-                            }
-                        }
-                    } else {
-                        debug!(
-                            "Compactor: skipping volume {} (frag: {:.1}%, dead: {} bytes, live: {} blobs)",
-                            vol_id,
-                            analysis.fragmentation * 100.0,
-                            analysis.dead_bytes,
-                            analysis.live_count,
-                        );
-                        stats.volumes_skipped += 1;
-                    }
-                }
+            let analysis = match self.analyze_volume(vol_id, &dedup_index, &blob_ref_index).await {
+                Ok(analysis) => analysis,
                 Err(e) => {
                     warn!("Compactor: failed to analyze volume {}: {}", vol_id, e);
                     stats.errors += 1;
+                    stats.complete = false;
+                    continue;
+                }
+            };
+            let unreadable =
+                analysis.total_bytes == 0 && analysis.live_count == 0 && analysis.dead_count == 0;
+            let should_compact = if unreadable {
+                let file_size = tokio::fs::metadata(self.volume_path(vol_id))
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                // Unreadable from offset 0: only safe to remove if no live
+                // index entry references this volume — otherwise bit-rot or
+                // corruption could cause us to destroy live data.
+                let has_live_refs = dedup_index.keys().any(|(vid, _)| *vid == vol_id)
+                    || blob_ref_index.keys().any(|(vid, _)| *vid == vol_id);
+                if file_size == 0 {
+                    false
+                } else if has_live_refs {
+                    warn!(
+                        "Compactor: volume {} has {} bytes on disk, 0 readable blobs, \
+                         but live index entries reference it — NOT deleting \
+                         (possible bit-rot / corruption, needs manual inspection)",
+                        vol_id, file_size
+                    );
+                    stats.complete = false;
+                    false
+                } else {
+                    warn!(
+                        "Compactor: volume {} has {} bytes on disk but 0 readable blobs \
+                         and no live index references — treating as dead",
+                        vol_id, file_size
+                    );
+                    true
+                }
+            } else if !analysis.read_to_end {
+                warn!(
+                    "Compactor: volume {} could not be read to its end; it is kept \
+                     (possible bit-rot / corruption, needs manual inspection)",
+                    vol_id
+                );
+                stats.errors += 1;
+                stats.complete = false;
+                false
+            } else {
+                self.worth_compacting(&analysis)
+            };
+
+            if !should_compact {
+                debug!(
+                    "Compactor: skipping volume {} (frag: {:.1}%, dead: {} bytes, live: {} blobs)",
+                    vol_id,
+                    analysis.fragmentation * 100.0,
+                    analysis.dead_bytes,
+                    analysis.live_count,
+                );
+                stats.volumes_skipped += 1;
+                continue;
+            }
+            if self.config.dry_run {
+                info!(
+                    "Compactor [DRY-RUN]: would compact volume {} \
+                     (frag: {:.1}%, dead: {} bytes, live: {} blobs)",
+                    vol_id,
+                    analysis.fragmentation * 100.0,
+                    analysis.dead_bytes,
+                    analysis.live_count,
+                );
+                stats.volumes_skipped += 1;
+                continue;
+            }
+
+            let outcome = if unreadable || analysis.live_count == 0 {
+                self.retire_dead_volume(vol_id).await
+            } else {
+                self.compact_volume(vol_id, &dedup_index, &blob_ref_index).await
+            };
+            match outcome {
+                Ok(Outcome::Reclaimed(result)) => {
+                    info!(
+                        "Compactor: compacted volume {} -> {}: \
+                         {} live blobs copied, {} dead skipped, \
+                         {} bytes reclaimed",
+                        vol_id,
+                        result.target_volume_id.unwrap_or(0),
+                        result.live_blobs_copied,
+                        result.dead_blobs_skipped,
+                        result.bytes_reclaimed,
+                    );
+                    stats.total_live_blobs += result.live_blobs_copied;
+                    stats.total_dead_blobs += result.dead_blobs_skipped;
+                    stats.total_bytes_reclaimed += result.bytes_reclaimed;
+                    stats.volumes_compacted += 1;
+                    compacted += 1;
+                }
+                Ok(Outcome::NoRoom(skip)) => {
+                    debug!(
+                        volume_id = vol_id,
+                        required = skip.required,
+                        available = skip.available,
+                        kept = skip.kept,
+                        "Compactor: volume skipped for room"
+                    );
+                    stats.volumes_skipped_no_room += 1;
+                    stats.no_room.get_or_insert(skip);
+                    stats.complete = false;
+                }
+                Ok(Outcome::Unmeasured) => {
+                    stats.volumes_deferred_unmeasured += 1;
+                    stats.complete = false;
+                }
+                Ok(Outcome::Readers) => {
+                    stats.volumes_skipped += 1;
+                    stats.complete = false;
+                }
+                Ok(Outcome::Kept(reason)) => {
+                    warn!("Compactor: volume {} kept: {}", vol_id, reason);
+                    stats.errors += 1;
+                    stats.complete = false;
+                }
+                Err(StorageError::InsufficientSpace {
+                    requested,
+                    available,
+                    reserve,
+                }) => {
+                    stats.volumes_skipped_no_room += 1;
+                    stats.no_room.get_or_insert(NoRoomSkip {
+                        volume_id: vol_id,
+                        required: requested,
+                        available,
+                        kept: reserve,
+                    });
+                    stats.complete = false;
+                }
+                Err(e) if e.is_index_poisoned() => return Err(e),
+                Err(e) => {
+                    warn!("Compactor: failed to compact volume {}: {}", vol_id, e);
+                    stats.errors += 1;
+                    stats.complete = false;
                 }
             }
 
             if max_per_run > 0 && compacted >= max_per_run {
                 info!("Compactor: reached max volumes per run ({})", max_per_run);
-                hit_volume_limit = true;
+                stats.complete = false;
                 break;
             }
         }
 
-        // Step 5: Compact metadata journal (single-node only).
-        // In federation mode, the replication layer manages journal compaction
-        // with replica-aware sequence tracking.
-        //
-        // SAFETY: only clear the journal when ALL volumes have been processed
-        // in this run. If we hit the max_volumes_per_run limit, dead volumes
-        // still exist on disk. Clearing the journal prematurely means a server
-        // restart could trigger volume-only recovery (if fjall internally
-        // compacts away object tombstones, making the objects keyspace appear
-        // empty), resurrecting objects that were already deleted.
-        if self.config.compact_journal && !hit_volume_limit {
+        self.finish(stats).await
+    }
+
+    /// Clear the journal after a complete run and flush the index.
+    ///
+    /// SAFETY: only clear the journal when every candidate volume was
+    /// reclaimed in this run. A volume skipped — for room, an unreadable
+    /// tail, the run limit — still holds dead data on disk; clearing the
+    /// journal then means a restart could trigger volume-only recovery (if
+    /// fjall internally compacts away object tombstones, making the objects
+    /// keyspace appear empty), resurrecting objects that were already deleted.
+    async fn finish(&self, mut stats: CompactionStats) -> Result<CompactionStats, StorageError> {
+        if self.config.dry_run {
+            stats.complete = false;
+            return Ok(stats);
+        }
+        if self.config.compact_journal && stats.complete {
             match self.index_db.compact_journal_all() {
                 Ok(removed) => {
                     if removed > 0 {
@@ -447,47 +605,103 @@ impl VolumeCompactor {
                         );
                     }
                 }
+                Err(e) if e.is_index_poisoned() => return Err(e),
                 Err(e) => {
                     warn!("Compactor: journal compaction failed (non-fatal): {}", e);
                 }
             }
         }
 
-        // Step 6: Flush fjall WAL to disk after all bulk deletes.
-        // This ensures deleted entries (sessions, parts, blob_refs, journal)
-        // are persisted and the WAL does not grow unbounded. Also triggers
-        // fjall's internal LSM compaction to reclaim tombstone space.
-        if let Err(e) = self.index_db.persist() {
-            warn!("Compactor: WAL flush failed (non-fatal): {}", e);
+        // Flush fjall WAL to disk after all bulk deletes: deleted entries
+        // (sessions, parts, blob_refs, journal) are persisted and the WAL
+        // does not grow unbounded.
+        match self.index_db.persist() {
+            Ok(()) => {}
+            Err(e) if e.is_index_poisoned() => return Err(e),
+            Err(e) => warn!("Compactor: WAL flush failed (non-fatal): {}", e),
         }
-
         Ok(stats)
     }
 
-    /// Fast-path: delete ALL non-active volumes when both dedup and blob_ref
+    fn worth_compacting(&self, analysis: &VolumeAnalysis) -> bool {
+        analysis.read_to_end
+            && analysis.dead_count > 0
+            && analysis.fragmentation >= self.config.fragmentation_threshold
+            && analysis.dead_bytes >= self.config.min_dead_bytes
+    }
+
+    /// The liveness indices: every location a dedup entry or live blob ref
+    /// names, and every blob a live record reaches.
+    async fn liveness(
+        &self,
+    ) -> Result<
+        (
+            HashMap<(u32, u64), [u8; 32]>,
+            HashMap<(u32, u64), Vec<BlobId>>,
+        ),
+        StorageError,
+    > {
+        // Step 2: Build dedup location index (volume_id, offset) -> content_hash
+        let mut dedup_index = self.build_dedup_index()?;
+        info!(
+            "Compactor: built dedup index with {} entries",
+            dedup_index.len()
+        );
+        // Step 2b: Build blob_ref location index (volume_id, offset) -> Vec<BlobId>
+        let mut blob_ref_index = self.build_blob_ref_index()?;
+        info!(
+            "Compactor: built blob_ref index with {} entries",
+            blob_ref_index.len()
+        );
+        // Step 2c: Keep every blob a live record reaches, whatever the counts
+        // say. Without it the run stops: deciding liveness by counts alone is
+        // how a count that drifted low would cost a live object its bytes.
+        self.keep_reachable_blobs(&mut dedup_index, &mut blob_ref_index).await?;
+        Ok((dedup_index, blob_ref_index))
+    }
+
+    /// Remove `*.dat.compacted` files a crash left between the rename and the
+    /// removal of a reclaimed volume: they were renamed only after every
+    /// reference to them had moved, durably.
+    async fn remove_leftovers(&self) {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.volumes_dir).await else {
+            return;
+        };
+        let mut removed = false;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".dat.compacted")
+                && tokio::fs::remove_file(entry.path()).await.is_ok()
+            {
+                info!("Compactor: removed leftover {}", name.to_string_lossy());
+                removed = true;
+            }
+        }
+        if removed {
+            let _ = sync_directory(&self.volumes_dir).await;
+        }
+    }
+
+    /// Fast-path: remove every sealed volume when both dedup and blob_ref
     /// indices are empty (no live data exists anywhere in the system).
     async fn purge_all_dead_volumes(
         &self,
-        volume_ids: &[u32],
-        current_volume_id: u32,
-        stats: &mut CompactionStats,
+        sealed: &[u32],
+        mut stats: CompactionStats,
     ) -> Result<CompactionStats, StorageError> {
         info!(
             "Compactor: dedup and blob_ref indices are both empty — \
-             purging all non-active volumes"
+             purging all sealed volumes"
         );
 
-        for &vol_id in volume_ids {
-            if vol_id == current_volume_id {
-                debug!("Compactor: skipping active volume {}", vol_id);
-                continue;
-            }
-
+        for &vol_id in sealed {
+            self.index_db.write_state().check()?;
             stats.volumes_scanned += 1;
 
-            let volume_path = self.volumes_dir.join(format!("volume_{:06}.dat", vol_id));
-            let file_size = tokio::fs::metadata(&volume_path).await.map(|m| m.len()).unwrap_or(0);
-
+            let file_size = tokio::fs::metadata(self.volume_path(vol_id))
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
             if file_size == 0 {
                 stats.volumes_skipped += 1;
                 continue;
@@ -502,60 +716,470 @@ impl VolumeCompactor {
                 continue;
             }
 
-            // Safe to delete — no live references exist
-            let compacted_path = volume_path.with_extension("dat.compacted");
-            match tokio::fs::rename(&volume_path, &compacted_path).await {
-                Ok(()) => {
-                    if let Err(e) = tokio::fs::remove_file(&compacted_path).await {
-                        warn!(
-                            "Compactor: failed to remove compacted volume {}: {}",
-                            vol_id, e
-                        );
-                        stats.errors += 1;
-                        continue;
-                    }
+            match self.retire_dead_volume(vol_id).await {
+                Ok(Outcome::Reclaimed(result)) => {
                     info!(
                         "Compactor: purged dead volume {} ({} bytes)",
-                        vol_id, file_size
+                        vol_id, result.bytes_reclaimed
                     );
-                    stats.total_bytes_reclaimed += file_size;
+                    stats.total_bytes_reclaimed += result.bytes_reclaimed;
                     stats.volumes_compacted += 1;
                 }
-                Err(e) => {
-                    warn!(
-                        "Compactor: failed to rename volume {} for purge: {}",
-                        vol_id, e
-                    );
+                Ok(Outcome::Kept(reason)) => {
+                    warn!("Compactor: volume {} kept: {}", vol_id, reason);
                     stats.errors += 1;
+                    stats.complete = false;
                 }
-            }
-        }
-
-        // Journal compaction + WAL flush: this fast-path returns early and
-        // skips the normal Step 5/6 at the end of run(). Since we processed
-        // ALL volumes (no max_per_run limit in this path), clearing the
-        // journal is safe — no dead volume data can be resurrected.
-        if self.config.compact_journal {
-            match self.index_db.compact_journal_all() {
-                Ok(removed) => {
-                    if removed > 0 {
-                        info!(
-                            "Compactor: compacted metadata journal — {} entries removed",
-                            removed
-                        );
-                    }
+                Ok(Outcome::Readers) => {
+                    stats.volumes_skipped += 1;
+                    stats.complete = false;
                 }
+                Ok(_) => stats.complete = false,
+                Err(e) if e.is_index_poisoned() => return Err(e),
                 Err(e) => {
-                    warn!("Compactor: journal compaction failed (non-fatal): {}", e);
+                    warn!("Compactor: failed to purge volume {}: {}", vol_id, e);
+                    stats.errors += 1;
+                    stats.complete = false;
                 }
             }
         }
+        self.finish(stats).await
+    }
 
-        if let Err(e) = self.index_db.persist() {
-            warn!("Compactor: WAL flush failed (non-fatal): {}", e);
+    /// Reclaim a volume with no live blob: nothing is copied, and the
+    /// volume is removed once it is retired and no reference to it is left.
+    async fn retire_dead_volume(&self, volume_id: u32) -> Result<Outcome, StorageError> {
+        let file_size = tokio::fs::metadata(self.volume_path(volume_id))
+            .await
+            .map_err(StorageError::Io)?
+            .len();
+        {
+            let barrier = self.index_db.relocation_barrier().await;
+            barrier.retire(volume_id, HashMap::new());
+        }
+        let none = HashMap::new();
+        let references = self.references_to(volume_id, &none).await?;
+        if let Some(reason) = references.unmoved {
+            self.index_db.relocation_barrier().await.restore(volume_id);
+            return Ok(Outcome::Kept(reason));
+        }
+        if !references.dedup.is_empty() || !references.blob_refs.is_empty() {
+            // Entries with no count left, pointing at bytes about to go.
+            let barrier = self.index_db.relocation_barrier().await;
+            let ops = self.relocation_ops(volume_id, &none, &references).await?;
+            let mut budget = match self.admit(volume_id, 0, &ops).await? {
+                Ok(budget) => budget,
+                Err(outcome) => {
+                    barrier.restore(volume_id);
+                    return Ok(outcome);
+                }
+            };
+            if let Err(e) = barrier.commit(ops, &mut budget).await {
+                barrier.restore(volume_id);
+                return Err(e);
+            }
+        }
+        if !self.remove_volume(volume_id).await? {
+            return Ok(Outcome::Readers);
+        }
+        Ok(Outcome::Reclaimed(CompactionResult {
+            source_volume_id: volume_id,
+            live_blobs_copied: 0,
+            dead_blobs_skipped: 0,
+            bytes_reclaimed: file_size,
+            target_volume_id: None,
+        }))
+    }
+
+    /// Admit a volume's compaction: its copies (`copied` physical bytes) and
+    /// the journal growth of `ops`, after a fresh measurement. The inner
+    /// `Err` says why the volume waits: no room, or no measurement.
+    async fn admit(
+        &self,
+        volume_id: u32,
+        copied: u64,
+        ops: &[BatchOp],
+    ) -> Result<Result<CompactionBudget, Outcome>, StorageError> {
+        let state = self.index_db.write_state().clone();
+        let metadata = self.index_db.wal_upper_bound(ops)?;
+        let files = if copied == 0 {
+            0
+        } else {
+            copied / self.volume_writer.read().await.max_volume_size().max(1) + 2
+        };
+        let volume = copied
+            .checked_add(copied.div_ceil(10))
+            .and_then(|bytes| bytes.checked_add(FILE_ALLOWANCE.checked_mul(files)?))
+            .ok_or_else(|| StorageError::InvalidData("compaction budget overflows u64".into()))?;
+        if let Some(guard) = &self.disk_guard {
+            let measured = guard.refresh().await;
+            if measured.is_err() || guard.snapshot().capacity.is_none() {
+                warn!(
+                    volume_id,
+                    "Compactor: disk could not be measured; the volume waits for the next run"
+                );
+                return Ok(Err(Outcome::Unmeasured));
+            }
+        }
+        match CompactionBudget::admit(self.disk_guard.as_ref(), state, volume, metadata) {
+            Ok(budget) => Ok(Ok(budget)),
+            Err(StorageError::InsufficientSpace {
+                requested,
+                available,
+                reserve,
+            }) => Ok(Err(Outcome::NoRoom(NoRoomSkip {
+                volume_id,
+                required: requested,
+                available,
+                kept: reserve,
+            }))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every reference to `volume_id` the index holds now: records, dedup
+    /// entries and blob refs. A record or live entry at an offset `moved`
+    /// does not cover is reported in `unmoved`.
+    async fn references_to(
+        &self,
+        volume_id: u32,
+        moved: &HashMap<u64, (u32, u64)>,
+    ) -> Result<References, StorageError> {
+        let mut references = References::default();
+        for (ks_id, key, record) in self.index_db.scan_objects_by_volume(volume_id).await? {
+            if record.is_delete_marker || record.is_erasure_coded() {
+                continue;
+            }
+            if !moved.contains_key(&record.offset) {
+                references.unmoved.get_or_insert(format!(
+                    "record {key} names offset {} which was not copied",
+                    record.offset
+                ));
+            }
+            references.records.push((ks_id, key, record));
+        }
+        for (hash, entry) in self.deduplicator.iter_entries()? {
+            if entry.volume_id != volume_id {
+                continue;
+            }
+            if !moved.contains_key(&entry.offset) && entry.ref_count > 0 {
+                references.unmoved.get_or_insert(format!(
+                    "a dedup entry with {} references names offset {} which was not copied",
+                    entry.ref_count, entry.offset
+                ));
+            }
+            references.dedup.push(hash);
+        }
+        for guard in self.index_db.blob_refs_keyspace().iter() {
+            let (key, value) = guard.into_inner().map_err(StorageError::from)?;
+            if key.len() != 32 {
+                continue;
+            }
+            let entry: BlobRefEntry = bincode::deserialize(&value)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            if entry.location.volume_id != volume_id {
+                continue;
+            }
+            if !moved.contains_key(&entry.location.offset) && entry.is_live() {
+                references.unmoved.get_or_insert(format!(
+                    "a live blob ref names offset {} which was not copied",
+                    entry.location.offset
+                ));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&key);
+            references.blob_refs.push(BlobId::from_content_hash(id));
+        }
+        Ok(references)
+    }
+
+    /// Remove a volume no reference names any more: renamed first (a crash
+    /// between leaves a `.compacted` file the next run removes), the
+    /// directory synced after the rename and after the removal.
+    async fn remove_volume(&self, volume_id: u32) -> Result<bool, StorageError> {
+        self.index_db.write_state().check()?;
+        if self.index_db.relocations().has_readers_for(volume_id) {
+            return Ok(false);
+        }
+        let volume_path = self.volume_path(volume_id);
+        let compacted_path = volume_path.with_extension("dat.compacted");
+        tokio::fs::rename(&volume_path, &compacted_path)
+            .await
+            .map_err(StorageError::Io)?;
+        sync_directory(&self.volumes_dir).await?;
+        self.stop_at(CrashPoint::Renamed)?;
+        tokio::fs::remove_file(&compacted_path).await.map_err(StorageError::Io)?;
+        sync_directory(&self.volumes_dir).await?;
+        info!("Compactor: deleted old volume {}", volume_id);
+        if let Some(guard) = &self.disk_guard {
+            // The room comes back by measurement, not by arithmetic.
+            let _ = guard.refresh().await;
+        }
+        Ok(true)
+    }
+
+    /// The live blobs of a sealed volume, in file order, and its dead bytes.
+    async fn live_blobs(
+        &self,
+        volume_id: u32,
+        dedup_index: &HashMap<(u32, u64), [u8; 32]>,
+        blob_ref_index: &HashMap<(u32, u64), Vec<BlobId>>,
+    ) -> Result<(Vec<LiveBlob>, u64, u64), StorageError> {
+        let reader = VolumeReader::new(&self.volumes_dir);
+        let file_size = tokio::fs::metadata(self.volume_path(volume_id))
+            .await
+            .map_err(StorageError::Io)?
+            .len();
+        let (mut live, mut dead_count, mut dead_bytes) = (Vec::new(), 0u64, 0u64);
+        let mut offset = 0u64;
+        while offset < file_size {
+            let (header, _key, _data) = reader.read_blob(volume_id, offset).await?;
+            let blob_total = blob_total(&header)?;
+            let loc = (volume_id, offset);
+            if dedup_index.contains_key(&loc) || blob_ref_index.contains_key(&loc) {
+                live.push(LiveBlob {
+                    offset,
+                    bytes: blob_total,
+                });
+            } else {
+                dead_count += 1;
+                dead_bytes += blob_total;
+            }
+            offset += blob_total;
+        }
+        Ok((live, dead_count, dead_bytes))
+    }
+
+    /// Placeholder relocation ops of the size the real ones will have: the
+    /// journal growth of the publication is admitted before the first copy.
+    fn planned_ops(
+        &self,
+        records: &[(KeyspaceId, String, IndexRecord)],
+        dedup: usize,
+        blob_refs: usize,
+    ) -> Result<Vec<BatchOp>, StorageError> {
+        let mut ops = Vec::new();
+        for (ks_id, rec_key, record) in records {
+            let mut moved = record.clone();
+            moved.file_id = u32::MAX - 2;
+            moved.offset = u64::MAX;
+            let value = bincode::serialize(&moved)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            ops.push(BatchOp {
+                keyspace: *ks_id,
+                action: BatchAction::Put(rec_key.clone().into_bytes(), value),
+            });
+            if let Some(journal) = &self.journal {
+                // Sized like the entry publication journals, without taking
+                // a sequence number from the journal.
+                let (bucket, key, version_id) = journal_key_of(*ks_id, rec_key, &moved);
+                let entry = JournalEntry {
+                    sequence: u64::MAX,
+                    timestamp: u64::MAX,
+                    placement_group: journal.placement_group(),
+                    event: JournalEventType::ObjectPut {
+                        bucket,
+                        key,
+                        version_id,
+                        record: moved,
+                    },
+                };
+                ops.push(BatchOp {
+                    keyspace: KeyspaceId::Journal,
+                    action: BatchAction::Put(
+                        u64::MAX.to_be_bytes().to_vec(),
+                        bincode::serialize(&entry)
+                            .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                    ),
+                });
+            }
+        }
+        for _ in 0..dedup {
+            ops.push(self.deduplicator.make_update_location_op(&[0; 32], u32::MAX, u64::MAX));
+        }
+        for _ in 0..blob_refs {
+            ops.push(BatchOp {
+                keyspace: KeyspaceId::BlobRefs,
+                action: BatchAction::RelocateBlobRef {
+                    blob_id: vec![0; 32],
+                    volume_id: u32::MAX,
+                    offset: u64::MAX,
+                },
+            });
+        }
+        Ok(ops)
+    }
+
+    /// Compacts a single sealed volume: copies its live blobs within an
+    /// admitted budget, syncs them, retires the volume, moves its references
+    /// in one batch under the relocation barrier, then removes it.
+    async fn compact_volume(
+        &self,
+        volume_id: u32,
+        dedup_index: &HashMap<(u32, u64), [u8; 32]>,
+        blob_ref_index: &HashMap<(u32, u64), Vec<BlobId>>,
+    ) -> Result<Outcome, StorageError> {
+        let (live, dead_blobs_skipped, bytes_reclaimed) =
+            self.live_blobs(volume_id, dedup_index, blob_ref_index).await?;
+        let copied =
+            live.iter().try_fold(0u64, |sum, blob| sum.checked_add(blob.bytes)).ok_or_else(
+                || StorageError::InvalidData("compaction live size overflows u64".into()),
+            )?;
+        let before = self.references_to(volume_id, &HashMap::new()).await?;
+        let planned =
+            self.planned_ops(&before.records, before.dedup.len(), before.blob_refs.len())?;
+        // Room for the references a concurrent write adds before publication.
+        let mut budget = match self.admit(volume_id, copied, &planned).await? {
+            Ok(budget) => budget,
+            Err(outcome) => return Ok(outcome),
+        };
+
+        // Copy every live blob, then sync: nothing names a copy before it is
+        // on disk.
+        let reader = VolumeReader::new(&self.volumes_dir);
+        let mut moved: HashMap<u64, (u32, u64)> = HashMap::with_capacity(live.len());
+        let mut target_volume_id = None;
+        for blob in &live {
+            self.index_db.write_state().check()?;
+            let (header, key, data) = reader.read_blob(volume_id, blob.offset).await?;
+            let (new_volume, new_offset) = {
+                let mut writer = self.volume_writer.write().await;
+                writer.write_blob_budgeted(&header, &key, &data, &mut budget).await?
+            };
+            target_volume_id = Some(new_volume);
+            moved.insert(blob.offset, (new_volume, new_offset));
+        }
+        self.stop_at(CrashPoint::Copied)?;
+        self.volume_writer.write().await.sync().await?;
+        sync_directory(&self.volumes_dir).await?;
+        self.stop_at(CrashPoint::Synced)?;
+
+        // Retire: from now on a commit that names the volume names the copy,
+        // and a read opens the copy.
+        self.index_db.relocation_barrier().await.retire(volume_id, moved.clone());
+        let references = self.references_to(volume_id, &moved).await?;
+        if let Some(reason) = references.unmoved {
+            self.index_db.relocation_barrier().await.restore(volume_id);
+            return Ok(Outcome::Kept(reason));
         }
 
-        Ok(stats.clone())
+        // Publish: under the barrier no other commit runs, so each reference
+        // is moved only if it still names the old place.
+        {
+            let barrier = self.index_db.relocation_barrier().await;
+            let published = match self.relocation_ops(volume_id, &moved, &references).await {
+                Ok(ops) if ops.is_empty() => Ok(()),
+                Ok(ops) => barrier.commit(ops, &mut budget).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = published {
+                // The references still name the source, which stays.
+                barrier.restore(volume_id);
+                return Err(e);
+            }
+        }
+
+        self.stop_at(CrashPoint::Published)?;
+        // No reference can name the volume any more: a later one is
+        // translated. One that remains means a bug; the source is kept.
+        let left = self.references_to(volume_id, &moved).await?;
+        if !left.records.is_empty() || !left.dedup.is_empty() || !left.blob_refs.is_empty() {
+            return Ok(Outcome::Kept(format!(
+                "{} records, {} dedup entries and {} blob refs still name it after publication",
+                left.records.len(),
+                left.dedup.len(),
+                left.blob_refs.len()
+            )));
+        }
+        if !self.remove_volume(volume_id).await? {
+            return Ok(Outcome::Readers);
+        }
+
+        Ok(Outcome::Reclaimed(CompactionResult {
+            source_volume_id: volume_id,
+            live_blobs_copied: live.len() as u64,
+            dead_blobs_skipped,
+            bytes_reclaimed,
+            target_volume_id,
+        }))
+    }
+
+    /// The batch moving each reference found to the copy of its blob, read
+    /// again here — under the barrier — so that only references still naming
+    /// the old place move: an overwrite or delete since is kept.
+    async fn relocation_ops(
+        &self,
+        volume_id: u32,
+        moved: &HashMap<u64, (u32, u64)>,
+        references: &References,
+    ) -> Result<Vec<BatchOp>, StorageError> {
+        let mut ops = Vec::new();
+        for (ks_id, rec_key, _) in &references.records {
+            let Some(mut record) = self.index_db.get_in(*ks_id, rec_key).await? else {
+                continue;
+            };
+            if record.file_id != volume_id || record.is_delete_marker {
+                continue;
+            }
+            let Some(&(new_volume, new_offset)) = moved.get(&record.offset) else {
+                continue;
+            };
+            record.file_id = new_volume;
+            record.offset = new_offset;
+            let value = bincode::serialize(&record)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            ops.push(BatchOp {
+                keyspace: *ks_id,
+                action: BatchAction::Put(rec_key.clone().into_bytes(), value),
+            });
+            if let Some(journal) = &self.journal {
+                let (bucket, key, version_id) = journal_key_of(*ks_id, rec_key, &record);
+                ops.push(journal.make_journal_entry_op(JournalEventType::ObjectPut {
+                    bucket,
+                    key,
+                    version_id,
+                    record,
+                })?);
+            }
+        }
+        for hash in &references.dedup {
+            let Some(entry) = self.deduplicator.get_entry(hash)? else {
+                continue;
+            };
+            if entry.volume_id != volume_id {
+                continue;
+            }
+            match moved.get(&entry.offset) {
+                Some(&(new_volume, new_offset)) => ops
+                    .push(self.deduplicator.make_update_location_op(hash, new_volume, new_offset)),
+                None => ops.push(self.deduplicator.make_remove_op(hash)),
+            }
+        }
+        let blob_refs = self.index_db.blob_refs_keyspace();
+        for blob_id in &references.blob_refs {
+            let Some(value) = blob_refs.get(blob_id.as_bytes()).map_err(StorageError::from)? else {
+                continue;
+            };
+            let entry: BlobRefEntry = bincode::deserialize(&value)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            if entry.location.volume_id != volume_id {
+                continue;
+            }
+            // Moved inside the batch, so a count a concurrent batch changes
+            // meanwhile is kept; an entry with no count left goes with the volume.
+            ops.push(BatchOp {
+                keyspace: KeyspaceId::BlobRefs,
+                action: match moved.get(&entry.location.offset) {
+                    Some(&(new_volume, new_offset)) => BatchAction::RelocateBlobRef {
+                        blob_id: blob_id.as_bytes().to_vec(),
+                        volume_id: new_volume,
+                        offset: new_offset,
+                    },
+                    None => BatchAction::Delete(blob_id.as_bytes().to_vec()),
+                },
+            });
+        }
+        Ok(ops)
     }
 
     /// Adds to the liveness indices every blob a live record of the index
@@ -672,6 +1296,14 @@ impl VolumeCompactor {
     /// 5. Delete blob_ref entries whose blob ID is not referenced by any
     ///    committed object or active multipart part.
     async fn purge_orphaned_refs(&self) -> Result<(usize, usize), StorageError> {
+        // Establish a scan generation after all previous commits finish. Copy
+        // and metadata scans remain outside the barrier. If any commit starts
+        // meanwhile, defer this purge rather than delete a newly live reference.
+        let generation = {
+            let _barrier = self.index_db.relocation_barrier().await;
+            self.index_db.write_state().mutation_generation()
+        };
+        let mut all_ops = Vec::new();
         // Step 1: Collect all live content hashes and manifest blob IDs
         // from the objects + IAM keyspaces.
         let (live_content_hashes, live_manifest_ids) =
@@ -748,12 +1380,14 @@ impl VolumeCompactor {
         let dedup_entries = self.deduplicator.iter_entries()?;
         let mut dedup_purged = 0usize;
 
+        let mut purge = Vec::new();
         for (content_hash, _entry) in &dedup_entries {
             if !live_content_hashes.contains(content_hash) {
-                self.deduplicator.remove_entry(content_hash)?;
+                purge.push(self.deduplicator.make_remove_op(content_hash));
                 dedup_purged += 1;
             }
         }
+        all_ops.extend(purge);
 
         if dedup_purged > 0 {
             info!(
@@ -806,11 +1440,10 @@ impl VolumeCompactor {
         // Delete expired session records from fjall.
         if !expired_session_keys.is_empty() {
             let count = expired_session_keys.len();
-            for key in &expired_session_keys {
-                multipart_sessions_ks
-                    .remove(&key[..])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
-            }
+            all_ops.extend(expired_session_keys.iter().map(|key| BatchOp {
+                keyspace: KeyspaceId::MultipartSessions,
+                action: BatchAction::Delete(key.clone()),
+            }));
             info!(
                 "Compactor: purged {} expired multipart sessions (TTL: {}s)",
                 count, self.config.multipart_session_ttl_secs
@@ -840,11 +1473,10 @@ impl VolumeCompactor {
         // 4c. Delete orphaned multipart part records.
         if !orphaned_part_keys.is_empty() {
             let count = orphaned_part_keys.len();
-            for key in &orphaned_part_keys {
-                multipart_parts_ks
-                    .remove(&key[..])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
-            }
+            all_ops.extend(orphaned_part_keys.iter().map(|key| BatchOp {
+                keyspace: KeyspaceId::MultipartParts,
+                action: BatchAction::Delete(key.clone()),
+            }));
             info!(
                 "Compactor: purged {} orphaned multipart part records (no live session)",
                 count
@@ -869,6 +1501,7 @@ impl VolumeCompactor {
                 "Compactor: some live manifests could not be read; no blob_ref entry is purged \
                  in this run"
             );
+            self.commit_purge(all_ops, generation).await?;
             return Ok((dedup_purged, 0));
         }
 
@@ -888,12 +1521,12 @@ impl VolumeCompactor {
             }
         }
 
-        for key in &blob_ref_keys_to_delete {
-            blob_refs_ks
-                .remove(&key[..])
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-            blob_ref_purged += 1;
-        }
+        blob_ref_purged += blob_ref_keys_to_delete.len();
+        all_ops.extend(blob_ref_keys_to_delete.into_iter().map(|key| BatchOp {
+            keyspace: KeyspaceId::BlobRefs,
+            action: BatchAction::Delete(key),
+        }));
+        self.commit_purge(all_ops, generation).await?;
 
         if blob_ref_purged > 0 {
             info!(
@@ -903,6 +1536,34 @@ impl VolumeCompactor {
         }
 
         Ok((dedup_purged, blob_ref_purged))
+    }
+
+    /// Commit the removal of entries nothing names, a batch at a time, each
+    /// batch's journal growth admitted like compaction's own (half the
+    /// reserve kept). A refusal stops the purge; the run goes on without it.
+    async fn commit_purge(&self, ops: Vec<BatchOp>, generation: u64) -> Result<(), StorageError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let barrier = self.index_db.relocation_barrier().await;
+        if self.index_db.write_state().mutation_generation() != generation {
+            return Err(StorageError::InvalidOperation {
+                operation: "orphan purge".into(),
+                reason: "concurrent metadata changes; retry on the next cycle".into(),
+            });
+        }
+        let mut ops = ops.into_iter().peekable();
+        while ops.peek().is_some() {
+            let chunk: Vec<BatchOp> = ops.by_ref().take(PURGE_BATCH).collect();
+            let mut budget = CompactionBudget::admit(
+                self.disk_guard.as_ref(),
+                self.index_db.write_state().clone(),
+                0,
+                self.index_db.wal_upper_bound(&chunk)?,
+            )?;
+            barrier.commit(chunk, &mut budget).await?;
+        }
+        Ok(())
     }
 
     /// Discovers all volume files in the volumes directory.
@@ -975,24 +1636,22 @@ impl VolumeCompactor {
         blob_ref_index: &HashMap<(u32, u64), Vec<BlobId>>,
     ) -> Result<VolumeAnalysis, StorageError> {
         let reader = VolumeReader::new(&self.volumes_dir);
-        let volume_path = self.volumes_dir.join(format!("volume_{:06}.dat", volume_id));
-        let file_size = tokio::fs::metadata(&volume_path).await.map_err(StorageError::Io)?.len();
+        let file_size = tokio::fs::metadata(self.volume_path(volume_id))
+            .await
+            .map_err(StorageError::Io)?
+            .len();
 
         let mut offset = 0u64;
         let mut live_bytes = 0u64;
         let mut dead_bytes = 0u64;
         let mut live_count = 0u64;
         let mut dead_count = 0u64;
+        let mut read_to_end = true;
 
         while offset < file_size {
             match reader.read_blob(volume_id, offset).await {
                 Ok((header, _key, _data)) => {
-                    let header_size = header
-                        .serialized_size()
-                        .map_err(|e| StorageError::Serialization(e.to_string()))?
-                        as u64;
-                    let blob_total = header_size + header.key_len as u64 + header.blob_len;
-
+                    let blob_total = blob_total(&header)?;
                     let loc = (volume_id, offset);
                     if dedup_index.contains_key(&loc) || blob_ref_index.contains_key(&loc) {
                         live_bytes += blob_total;
@@ -1009,6 +1668,7 @@ impl VolumeCompactor {
                         volume_id,
                         offset, "Failed to read blob during analysis, stopping scan: {e}"
                     );
+                    read_to_end = false;
                     break;
                 }
             }
@@ -1029,172 +1689,20 @@ impl VolumeCompactor {
             live_count,
             dead_count,
             fragmentation,
+            read_to_end,
         })
     }
+}
 
-    /// Compacts a single volume: copies live blobs to a new volume,
-    /// updates index, dedup, and blob refs, then deletes the old volume.
-    async fn compact_volume(
-        &self,
-        volume_id: u32,
-        dedup_index: &HashMap<(u32, u64), [u8; 32]>,
-        blob_ref_index: &HashMap<(u32, u64), Vec<BlobId>>,
-    ) -> Result<CompactionResult, StorageError> {
-        let reader = VolumeReader::new(&self.volumes_dir);
-        let volume_path = self.volumes_dir.join(format!("volume_{:06}.dat", volume_id));
-        let file_size = tokio::fs::metadata(&volume_path).await.map_err(StorageError::Io)?.len();
-
-        let mut live_blobs_copied = 0u64;
-        let mut dead_blobs_skipped = 0u64;
-        let mut bytes_reclaimed = 0u64;
-        let mut target_volume_id = None;
-
-        // Collect relocations: (old_offset, content_hash_opt, blob_ids, key, new_volume_id, new_offset)
-        struct Relocation {
-            old_offset: u64,
-            content_hash: Option<[u8; 32]>,
-            blob_ids: Vec<BlobId>,
-            new_vol_id: u32,
-            new_offset: u64,
-        }
-        let mut relocations: Vec<Relocation> = Vec::new();
-
-        let mut offset = 0u64;
-        while offset < file_size {
-            match reader.read_blob(volume_id, offset).await {
-                Ok((header, key, data)) => {
-                    let header_size = header
-                        .serialized_size()
-                        .map_err(|e| StorageError::Serialization(e.to_string()))?
-                        as u64;
-                    let blob_total = header_size + header.key_len as u64 + header.blob_len;
-
-                    let loc = (volume_id, offset);
-                    let content_hash = dedup_index.get(&loc).copied();
-                    let blob_ids = blob_ref_index.get(&loc).cloned().unwrap_or_default();
-
-                    if content_hash.is_some() || !blob_ids.is_empty() {
-                        // Live blob — copy to new volume via the shared writer
-                        let (new_vol_id, new_offset) = {
-                            let mut writer = self.volume_writer.write().await;
-                            writer.write_blob(&header, &key, &data).await?
-                        };
-
-                        target_volume_id = Some(new_vol_id);
-                        relocations.push(Relocation {
-                            old_offset: offset,
-                            content_hash,
-                            blob_ids,
-                            new_vol_id,
-                            new_offset,
-                        });
-                        live_blobs_copied += 1;
-                    } else {
-                        dead_blobs_skipped += 1;
-                        bytes_reclaimed += blob_total;
-                    }
-
-                    offset += blob_total;
-                }
-                Err(e) => {
-                    warn!(
-                        volume_id,
-                        offset, "Failed to read blob during compaction, stopping scan: {e}"
-                    );
-                    break;
-                }
-            }
-        }
-
-        // Atomically update all IndexRecords, DedupEntries, and BlobRefEntries
-        if !relocations.is_empty() {
-            let mut ops = Vec::with_capacity(relocations.len() * 3);
-
-            // Pre-fetch all index records for this volume once (not per relocation)
-            let volume_records = self.index_db.scan_objects_by_volume(volume_id).await?;
-
-            for reloc in &relocations {
-                // Update DedupEntry location (if this blob is tracked by dedup)
-                if let Some(ref content_hash) = reloc.content_hash {
-                    let dedup_op = self.deduplicator.make_update_location_op(
-                        content_hash,
-                        reloc.new_vol_id,
-                        reloc.new_offset,
-                    );
-                    ops.push(dedup_op);
-                }
-
-                // Update BlobRefEntry locations for all BlobIds pointing to old
-                // location: moved inside the batch, so a count a concurrent
-                // batch changes meanwhile is kept.
-                for blob_id in &reloc.blob_ids {
-                    ops.push(BatchOp {
-                        keyspace: KeyspaceId::BlobRefs,
-                        action: BatchAction::RelocateBlobRef {
-                            blob_id: blob_id.as_bytes().to_vec(),
-                            volume_id: reloc.new_vol_id,
-                            offset: reloc.new_offset,
-                        },
-                    });
-                }
-
-                // Find IndexRecords pointing to old location in this volume
-                for (ks_id, rec_key, record) in &volume_records {
-                    if record.offset == reloc.old_offset && record.file_id == volume_id {
-                        let mut updated = record.clone();
-                        updated.file_id = reloc.new_vol_id;
-                        updated.offset = reloc.new_offset;
-                        let value = bincode::serialize(&updated)
-                            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                        ops.push(BatchOp {
-                            keyspace: *ks_id,
-                            action: BatchAction::Put(rec_key.clone().into_bytes(), value),
-                        });
-                        if let Some(journal) = &self.journal {
-                            let (bucket, key, version_id) =
-                                journal_key_of(*ks_id, rec_key, &updated);
-                            ops.push(journal.make_journal_entry_op(
-                                JournalEventType::ObjectPut {
-                                    bucket,
-                                    key,
-                                    version_id,
-                                    record: updated,
-                                },
-                            )?);
-                        }
-                    }
-                }
-            }
-
-            // Single atomic commit for all relocations
-            self.index_db.batch_write(ops).await?;
-
-            // Sync the volume writer to ensure new blobs are durable
-            {
-                let mut writer = self.volume_writer.write().await;
-                writer.sync().await?;
-            }
-        }
-
-        // Delete old volume file ONLY after all updates are committed and synced
-        if live_blobs_copied > 0 || dead_blobs_skipped > 0 {
-            // Rename to .compacted first (recoverable if crash between rename and delete)
-            let compacted_path = volume_path.with_extension("dat.compacted");
-            tokio::fs::rename(&volume_path, &compacted_path)
-                .await
-                .map_err(StorageError::Io)?;
-            tokio::fs::remove_file(&compacted_path).await.map_err(StorageError::Io)?;
-            info!("Compactor: deleted old volume {}", volume_id);
-        }
-
-        Ok(CompactionResult {
-            source_volume_id: volume_id,
-            live_blobs_copied,
-            dead_blobs_skipped,
-            bytes_reclaimed,
-            target_volume_id,
-        })
-    }
+/// Header, key and payload of a blob as stored.
+fn blob_total(header: &BlobHeader) -> Result<u64, StorageError> {
+    let header_size = header
+        .serialized_size()
+        .map_err(|e| StorageError::Serialization(e.to_string()))? as u64;
+    header_size
+        .checked_add(u64::from(header.key_len))
+        .and_then(|bytes| bytes.checked_add(header.blob_len))
+        .ok_or_else(|| StorageError::InvalidData("physical blob size overflows u64".into()))
 }
 
 /// The bucket, key and version a record of `keyspace` stored under

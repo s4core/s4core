@@ -257,6 +257,8 @@ pub(crate) enum BucketChangeError {
     Unavailable(String),
     /// Local storage, or an object delete, failed.
     Storage(String),
+    /// Typed local failure retained until the final S3/admin response.
+    Local(s4_core::StorageError),
 }
 
 /// The S3 response for a bucket that was not created or deleted.
@@ -270,6 +272,7 @@ fn bucket_change_error_response(error: BucketChangeError) -> Response {
             (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
         }
         BucketChangeError::Storage(message) => S3Error::InternalError(message).into_response(),
+        BucketChangeError::Local(error) => super::storage_error_to_response(&error),
     }
 }
 
@@ -339,7 +342,7 @@ pub(crate) async fn create_bucket_marker(
         .map(|_| ())
         .map_err(|e| {
             error!("Failed to create bucket marker: {:?}", e);
-            BucketChangeError::Storage(format!("Failed to create bucket: {e}"))
+            BucketChangeError::Local(e)
         })
 }
 
@@ -442,9 +445,7 @@ pub(crate) async fn delete_bucket_and_contents(
     }
     // A failed listing must not be read as "nothing left": that would drop
     // the bucket marker while its objects are still stored.
-    let listing_failed = |e: s4_core::StorageError| {
-        BucketChangeError::Storage(format!("Failed to list objects in '{bucket}': {e}"))
-    };
+    let listing_failed = |e: s4_core::StorageError| BucketChangeError::Local(e);
     if force {
         loop {
             let objects = storage.list_objects(bucket, "", 1000).await.map_err(listing_failed)?;
@@ -457,7 +458,7 @@ pub(crate) async fn delete_bucket_and_contents(
                         "Failed to delete object {} during force delete: {:?}",
                         key, e
                     );
-                    BucketChangeError::Storage(format!("Failed to delete object {key}: {e}"))
+                    BucketChangeError::Local(e)
                 })?;
             }
         }
@@ -466,7 +467,7 @@ pub(crate) async fn delete_bucket_and_contents(
     }
     storage.delete_object("__system__", &marker_key).await.map_err(|e| {
         error!("Failed to delete bucket marker: {:?}", e);
-        BucketChangeError::Storage("Failed to delete bucket".to_string())
+        BucketChangeError::Local(e)
     })?;
     for key in &super::bucket_config_keys(bucket) {
         let _ = storage.delete_object("__system__", key).await;
@@ -1202,6 +1203,11 @@ pub async fn delete_objects(
                             "ServiceUnavailable",
                             "The delete did not reach a write quorum",
                         )
+                    } else if response.status() == StatusCode::INSUFFICIENT_STORAGE {
+                        (
+                            "InsufficientStorage",
+                            "The delete was refused for insufficient disk space",
+                        )
                     } else {
                         ("InternalError", "The delete failed")
                     };
@@ -1214,12 +1220,7 @@ pub async fn delete_objects(
                 }
             }
         }
-        let xml_response = xml::delete_objects_response(&result, request.quiet);
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/xml")
-            .body(Body::from(xml_response))
-            .unwrap();
+        return delete_objects_answer(&result, request.quiet);
     }
 
     let storage = state.storage.read().await;
@@ -1253,13 +1254,20 @@ pub async fn delete_objects(
         }
     }
 
-    let xml_response = xml::delete_objects_response(&result, request.quiet);
+    delete_objects_answer(&result, request.quiet)
+}
 
-    Response::builder()
+/// The `200` answer of DeleteObjects. Keys already deleted stay reported as
+/// deleted; when some key was refused for a retry (`ServiceUnavailable`: no
+/// quorum, or a node whose index is poisoned) the answer says when to retry.
+fn delete_objects_answer(result: &DeleteObjectsResult, quiet: bool) -> Response {
+    let mut answer = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/xml")
-        .body(Body::from(xml_response))
-        .unwrap()
+        .header(header::CONTENT_TYPE, "application/xml");
+    if result.errors.iter().any(|error| error.code == "ServiceUnavailable") {
+        answer = answer.header(header::RETRY_AFTER, "1");
+    }
+    answer.body(Body::from(xml::delete_objects_response(result, quiet))).unwrap()
 }
 
 /// Deletes a single object within batch delete operation.
@@ -1313,12 +1321,16 @@ async fn delete_single_object(
             code: "NoSuchVersion".to_string(),
             message: "Version not found".to_string(),
         }),
-        Err(e) => Err(DeleteError {
-            key: key.to_string(),
-            version_id: version_id.map(|s| s.to_string()),
-            code: "InternalError".to_string(),
-            message: format!("Failed to delete: {}", e),
-        }),
+        Err(e) => {
+            super::record_storage_refusal(&e);
+            let error = super::storage_error_to_s3(&e);
+            Err(DeleteError {
+                key: key.to_string(),
+                version_id: version_id.map(|s| s.to_string()),
+                code: error.code().into(),
+                message: error.to_string(),
+            })
+        }
     }
 }
 

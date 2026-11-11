@@ -213,6 +213,7 @@ pub struct MetadataJournal {
     sequence: AtomicU64,
     /// Placement group this journal belongs to.
     placement_group: PlacementGroupId,
+    index: Option<std::sync::Arc<super::IndexDb>>,
 }
 
 impl MetadataJournal {
@@ -234,8 +235,7 @@ impl MetadataJournal {
         // Journal keys are big-endian u64 sequence numbers, so the last
         // entry in iteration order is the highest.
         let max_seq = if let Some(guard) = partition.iter().next_back() {
-            let (key_bytes, _) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key_bytes, _) = guard.into_inner().map_err(StorageError::from)?;
             if key_bytes.len() == 8 {
                 u64::from_be_bytes(key_bytes[..8].try_into().unwrap_or([0u8; 8]))
             } else {
@@ -247,9 +247,16 @@ impl MetadataJournal {
 
         Ok(Self {
             partition,
+            index: None,
             sequence: AtomicU64::new(max_seq),
             placement_group,
         })
+    }
+
+    /// Share the index's write state, including direct journal cleanup.
+    pub(crate) fn with_index(mut self, index: std::sync::Arc<super::IndexDb>) -> Self {
+        self.index = Some(index);
+        self
     }
 
     /// Returns the current (latest) sequence number.
@@ -261,7 +268,7 @@ impl MetadataJournal {
     pub fn entry_count(&self) -> Result<u64, StorageError> {
         let mut count = 0u64;
         for guard in self.partition.iter() {
-            let _ = guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let _ = guard.into_inner().map_err(StorageError::from)?;
             count += 1;
         }
         Ok(count)
@@ -276,8 +283,7 @@ impl MetadataJournal {
     pub fn size_bytes(&self) -> Result<u64, StorageError> {
         let mut total = 0u64;
         for guard in self.partition.iter() {
-            let (key, value) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key, value) = guard.into_inner().map_err(StorageError::from)?;
             total += key.len() as u64 + value.len() as u64;
         }
         Ok(total)
@@ -327,8 +333,7 @@ impl MetadataJournal {
     pub fn iter_entries(&self) -> Result<Vec<JournalEntry>, StorageError> {
         let mut entries = Vec::new();
         for guard in self.partition.iter() {
-            let (_key_bytes, value_bytes) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (_key_bytes, value_bytes) = guard.into_inner().map_err(StorageError::from)?;
             let entry: JournalEntry = bincode::deserialize(&value_bytes)
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             entries.push(entry);
@@ -343,8 +348,7 @@ impl MetadataJournal {
     ) -> Result<Vec<JournalEntry>, StorageError> {
         let mut entries = Vec::new();
         for guard in self.partition.iter() {
-            let (key_bytes, value_bytes) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key_bytes, value_bytes) = guard.into_inner().map_err(StorageError::from)?;
             if key_bytes.len() == 8 {
                 let seq = u64::from_be_bytes(key_bytes[..8].try_into().unwrap_or([0u8; 8]));
                 if seq <= after_sequence {
@@ -369,29 +373,32 @@ impl MetadataJournal {
     ///
     /// The number of entries removed.
     pub fn compact(&self, min_confirmed_sequence: Option<u64>) -> Result<u64, StorageError> {
-        let safe_seq = match min_confirmed_sequence {
-            Some(confirmed) => confirmed,
-            None => self.sequence.load(Ordering::SeqCst),
+        let action = || {
+            let safe_seq = match min_confirmed_sequence {
+                Some(confirmed) => confirmed,
+                None => self.sequence.load(Ordering::SeqCst),
+            };
+
+            let mut removed = 0u64;
+            for guard in self.partition.iter() {
+                let (key_bytes, _) = guard.into_inner().map_err(StorageError::from)?;
+                if key_bytes.len() != 8 {
+                    continue;
+                }
+                let seq = u64::from_be_bytes(key_bytes[..8].try_into().unwrap_or([0u8; 8]));
+                if seq > safe_seq {
+                    break;
+                }
+                self.partition.remove(key_bytes.to_vec()).map_err(StorageError::from)?;
+                removed += 1;
+            }
+
+            Ok(removed)
         };
-
-        let mut removed = 0u64;
-        for guard in self.partition.iter() {
-            let (key_bytes, _) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
-            if key_bytes.len() != 8 {
-                continue;
-            }
-            let seq = u64::from_be_bytes(key_bytes[..8].try_into().unwrap_or([0u8; 8]));
-            if seq > safe_seq {
-                break;
-            }
-            self.partition
-                .remove(key_bytes.to_vec())
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-            removed += 1;
+        match &self.index {
+            Some(index) => index.write_checked(action),
+            None => action(),
         }
-
-        Ok(removed)
     }
 
     /// Returns true if the journal keyspace is empty.

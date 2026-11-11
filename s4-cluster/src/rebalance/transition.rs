@@ -513,6 +513,7 @@ impl PoolTransition {
             None => Vec::new(),
         };
         proto::PoolMoveResponse {
+            upload_no_room: false,
             phase: match self.phase() {
                 GenerationPhase::Prepared => 0,
                 GenerationPhase::Moving => 1,
@@ -538,6 +539,7 @@ impl crate::rpc::PoolMoveResponder for PoolTransition {
         if let Some(upload) = &request.hand_over_upload {
             let transfer =
                 self.uploads.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let mut upload_no_room = false;
             let (upload_outcome, upload_error) = match transfer {
                 _ if request.pool_id != self.origin.pool_id.as_u32() => (
                     3,
@@ -546,10 +548,16 @@ impl crate::rpc::PoolMoveResponder for PoolTransition {
                         self.origin.pool_id, request.pool_id
                     ),
                 ),
-                Some(transfer) => transfer.answer_hand_over(upload).await.outcome(),
+                Some(transfer) => {
+                    let outcome = transfer.answer_hand_over(upload).await;
+                    upload_no_room =
+                        matches!(outcome, crate::rebalance::UploadHandedOver::NoRoom(_));
+                    outcome.outcome()
+                }
                 None => (3, "this node hands no uploads over".into()),
             };
             return proto::PoolMoveResponse {
+                upload_no_room,
                 upload_outcome,
                 upload_error,
                 ..self.status().await
@@ -560,6 +568,7 @@ impl crate::rpc::PoolMoveResponder for PoolTransition {
             || request.to_epoch != self.to_epoch()
         {
             return proto::PoolMoveResponse {
+                upload_no_room: false,
                 error: format!(
                     "this node moves pool {} from epoch {} to {}, not pool {} from {} to {}",
                     self.origin.pool_id,

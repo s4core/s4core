@@ -36,8 +36,9 @@
 //! - **The history of each user is linear:** of two confirmed changes of one
 //!   user, the later read the earlier.
 //! - **A name is one user:** no two confirmed creations of one name are both
-//!   alive at the end, and the name resolves — by the directory's rule, the
-//!   later epoch first — to the confirmed one.
+//!   alive at the end without a later creation having observed the earlier
+//!   user's deletion. The name resolves to the current confirmed allocation;
+//!   a partial update may leave a retired record on a node.
 //!
 //! The seed of a failing history is printed. `S4_IAM_MODEL_HISTORIES` sets
 //! how many histories run (2 000 by default; the plan's criterion is 10 000),
@@ -746,12 +747,46 @@ impl Model {
                 .iter()
                 .filter(|(_, v)| v.value.as_ref().is_some_and(|value| value.name == name))
                 .collect();
+            // An ambiguous delete can take effect, free the name and be
+            // followed by a new allocation. An older ambiguous update may
+            // survive on an isolated node, so the old record can be live at
+            // convergence without owning the name anymore. Retire it only
+            // when a creation that actually survives read its tombstone:
+            // an unconfirmed duplicate without that evidence must still fail.
+            let retired: BTreeSet<&String> = self
+                .changes
+                .iter()
+                .filter(|change| matches!(&change.kind, Kind::Create(created) if created == name))
+                .filter(|change| {
+                    change.write.is_some_and(|write| {
+                        alive.iter().any(|(key, version)| {
+                            **key == self.writes[write].key && self.descends(version.write, write)
+                        })
+                    })
+                })
+                .flat_map(|change| change.read.iter())
+                .filter(|(_, version)| version.value.is_none())
+                .filter(|(key, deleted)| {
+                    self.writes.iter().enumerate().any(|(write, previous)| {
+                        &previous.key == *key
+                            && previous
+                                .version
+                                .value
+                                .as_ref()
+                                .is_some_and(|value| value.name == name)
+                            && self.descends(deleted.write, write)
+                    })
+                })
+                .map(|(key, _)| key)
+                .collect();
             let confirmed: Vec<&(&String, &Version)> = alive
                 .iter()
                 .filter(|(key, _)| {
-                    self.writes
-                        .iter()
-                        .any(|w| &w.key == *key && w.based_on.is_none() && w.confirmed)
+                    !retired.contains(key)
+                        && self
+                            .writes
+                            .iter()
+                            .any(|w| &w.key == *key && w.based_on.is_none() && w.confirmed)
                 })
                 .collect();
             if confirmed.len() > 1 {
@@ -840,11 +875,33 @@ fn counterexample(mutation: Mutation) -> Option<(u64, String)> {
 /// change brought back.
 #[test]
 fn the_counterexamples_found_stay_fixed() {
-    for seed in [7_241_580_682_314_574_484, 2_503_380_748_822_901_893] {
+    for seed in [
+        7_241_580_682_314_574_484,
+        2_503_380_748_822_901_893,
+        11_611_918_634_521_162_851,
+    ] {
         if let (Some(violation), _) = history(seed, Mutation::None) {
             panic!("seed {seed}: {violation}");
         }
     }
+}
+
+#[test]
+fn name_reuse_requires_evidence_of_the_previous_users_deletion() {
+    let mut model = Model::new(11_611_918_634_521_162_851, Mutation::None);
+    model.run(400);
+    assert_eq!(model.violation(), None);
+    let replacement = model
+        .changes
+        .iter_mut()
+        .find(|change| {
+            change.write.is_some_and(|write| {
+                model.writes[write].key == "u0002" && model.writes[write].based_on.is_none()
+            })
+        })
+        .unwrap();
+    assert!(replacement.read.remove("u0001").unwrap().value.is_none());
+    assert!(model.violation().is_some_and(|why| why.contains("answered by u0002")));
 }
 
 #[test]

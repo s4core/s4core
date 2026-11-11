@@ -230,6 +230,19 @@ impl WriteRule {
         })
     }
 
+    /// A physical-space refusal matters only inside an unmet requirement.
+    /// Refusals in an already satisfied layout never change another layout's error.
+    pub fn no_room_in_unmet(&self, acked: &[NodeId], no_room: &[NodeId]) -> bool {
+        self.requirements.iter().any(|requirement| {
+            requirement.nodes.iter().filter(|node| acked.contains(node)).count()
+                < usize::from(requirement.count)
+                && requirement
+                    .nodes
+                    .iter()
+                    .any(|node| no_room.contains(node) && !acked.contains(node))
+        })
+    }
+
     /// Whether the nodes in `acked` meet every requirement.
     pub fn met(&self, acked: &[NodeId]) -> bool {
         self.unmet(acked).is_none()

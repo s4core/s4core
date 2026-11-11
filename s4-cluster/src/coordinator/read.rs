@@ -1520,7 +1520,12 @@ impl QuorumReadCoordinator {
         key: &str,
         selected: &ObjectDigest,
     ) -> Result<(Vec<u8>, s4_core::IndexRecord), ClusterError> {
-        let (data, record) = self.fetch_full_object(bucket, key, selected.node_id).await?;
+        let (data, record) = match self.fetch_full_object(bucket, key, selected.node_id).await {
+            Ok(object) => object,
+            Err(error) => {
+                return Err(self.check_detached_source(bucket, key, selected.node_id, error).await)
+            }
+        };
         let same = HlcTimestamp::of_record(&record) == selected.hlc
             && record.etag == selected.etag
             && record.size == selected.size
@@ -1544,7 +1549,13 @@ impl QuorumReadCoordinator {
         selected: &ObjectDigest,
         range: Option<(u64, u64)>,
     ) -> Result<QuorumReadStreamResult, ClusterError> {
-        let stream = self.open_stream_from_replica(bucket, key, selected.node_id, range).await?;
+        let stream = match self.open_stream_from_replica(bucket, key, selected.node_id, range).await
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                return Err(self.check_detached_source(bucket, key, selected.node_id, error).await)
+            }
+        };
         let same = stream.hlc == selected.hlc
             && stream.etag == selected.etag
             && stream.total_size == selected.size
@@ -1557,6 +1568,23 @@ impl QuorumReadCoordinator {
             return Err(source_changed());
         }
         Ok(stream)
+    }
+
+    /// Tiering can detach the hot copy after its digest was selected. The
+    /// storage/RPC error alone cannot identify that race (older replicas use
+    /// Internal too). Recheck metadata only on a failed fetch, then use the
+    /// existing bounded reselection; unchanged sources keep the original error.
+    async fn check_detached_source(
+        &self,
+        bucket: &str,
+        key: &str,
+        node_id: NodeId,
+        error: ClusterError,
+    ) -> ClusterError {
+        match self.digest_task(node_id, bucket, key).await {
+            DigestResult::Success(current) if current.erasure_coded => source_changed(),
+            _ => error,
+        }
     }
 
     async fn fetch_full_object(

@@ -237,7 +237,7 @@
             "uid": "${datasource}"
           },
           "expr": "s4_cluster_peer_up{instance=~\"$instance\"}",
-          "legendFormat": "{{instance}} \u2192 {{peer}}",
+          "legendFormat": "{{instance}} → {{peer}}",
           "refId": "A",
           "range": true
         }
@@ -1183,7 +1183,7 @@
       "type": "timeseries",
       "id": 22,
       "title": "Disk used",
-      "description": "The filesystem under each node's data directory, as the node measures it for its peers every 30 seconds. A node that cannot measure it reports a total of 0 and is left out.",
+      "description": "Last measured filesystem usage on each node, from the shared disk monitor in single and cluster mode. Errors retain the previous sample; check measurement success and sample age.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2374,7 +2374,7 @@
       "type": "timeseries",
       "id": 48,
       "title": "IAM adoption pending",
-      "description": "s4_iam_adoption_pending: 1 while some node of the pool keeps IAM users of its own that the pool has not taken over \u2014 an earlier release, or the node as a single node, stored them on it alone \u2014 and IAM changes are refused (409 IamAdoptionPending). A fresh pool shows 1 for a moment after it starts, until every node announced it keeps none; after an upgrade it stays 1 until the operator decides through /api/admin/iam/adoption.",
+      "description": "s4_iam_adoption_pending: 1 while some node of the pool keeps IAM users of its own that the pool has not taken over — an earlier release, or the node as a single node, stored them on it alone — and IAM changes are refused (409 IamAdoptionPending). A fresh pool shows 1 for a moment after it starts, until every node announced it keeps none; after an upgrade it stays 1 until the operator decides through /api/admin/iam/adoption.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -2679,7 +2679,7 @@
       "type": "timeseries",
       "id": 55,
       "title": "Left to hand over",
-      "description": "s4_rebalance_remaining_bytes: estimate of what each old node still has to go through before it handed its keys to the new owners \u2014 its stored bytes in the share of its ranges not handed over. It counts erasure-coded shards too, which do not move, so on such a pool it is an upper bound. 0 once a node handed over everything.",
+      "description": "s4_rebalance_remaining_bytes: estimate of what each old node still has to go through before it handed its keys to the new owners — its stored bytes in the share of its ranges not handed over. It counts erasure-coded shards too, which do not move, so on such a pool it is an upper bound. 0 once a node handed over everything.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3230,6 +3230,455 @@
           "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "p99",
           "refId": "B",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "id": 62,
+      "title": "Disk monitoring",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 138
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "id": 63,
+      "title": "Disk state",
+      "description": "Exactly one effective disk state is 1. Admission preserves the configured reserve; poisoned forbids mutations until restart. Unknown and stale capacity remain separately observable.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 139
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "s4_node_disk_state{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} {{state}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 64,
+      "title": "Disk reserve",
+      "description": "Effective reserve, capped at half the filesystem.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 139
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "s4_node_disk_reserve_bytes{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 65,
+      "title": "Disk measurement succeeded",
+      "description": "The latest attempt: 0 on failure or before the first successful sample. Retained values must be read with their age.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 139
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "s4_node_disk_measurement_success{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 66,
+      "title": "Disk sample age",
+      "description": "Age since the original successful measurement; failure never refreshes the timestamp.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 139
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(time() - s4_node_disk_sample_timestamp_seconds{instance=~\"$instance\"}) and (s4_node_disk_sample_timestamp_seconds{instance=~\"$instance\"} > 0)",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 67,
+      "title": "Disk write refusals",
+      "description": "Disk-space refusals by path: client (one per final refused operation, each refused bulk-delete key), replica (receiver admission), hint (local hint log), compaction (one per skipped volume). Poisoning is a separate 503 state.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 147
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(s4_disk_write_refused_total{instance=~\"$instance\",path=~\"client|replica|hint|compaction\"}[$__rate_interval])",
+          "legendFormat": "{{instance}} {{path}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 68,
+      "title": "Work waiting for disk recovery",
+      "description": "Repair work deferred for insufficient disk space or a poisoned index; it has not confirmed delivery or advanced a repair frontier.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 155
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(s4_disk_work_deferred_total{instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "{{instance}} {{path}}",
+          "refId": "A",
+          "range": true
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 69,
+      "title": "Metadata index poisoned",
+      "description": "A failed index journal write latched the node read-only until restart. Freeing space alone does not clear it.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 155
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "lineInterpolation": "linear",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "color": {
+            "mode": "palette-classic"
+          },
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "s4_storage_index_poisoned{instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}",
+          "refId": "A",
           "range": true
         }
       ]

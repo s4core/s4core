@@ -28,7 +28,17 @@ use s4_core::storage::BitcaskStorageEngine;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// What every caller of a compaction run reports the same way: one refusal
+/// per volume skipped for room, and one WARN line for the run.
+pub fn report_compaction_room(stats: &s4_compactor::CompactionStats) {
+    metrics::counter!("s4_disk_write_refused_total", "path" => "compaction")
+        .increment(stats.volumes_skipped_no_room);
+    if let Some(summary) = stats.no_room_summary() {
+        warn!("{summary}");
+    }
+}
 
 /// Parses an "HH:MM" string into (hour, minute). Returns `None` on invalid input.
 fn parse_time(s: &str) -> Option<(u32, u32)> {
@@ -188,10 +198,12 @@ impl CompactionWorker {
                 storage.volume_writer().clone(),
                 compaction_config,
             )
-            .with_journal(storage.journal_handle());
+            .with_journal(storage.journal_handle())
+            .with_disk_guard(storage.disk_guard().cloned());
 
             match compactor.run().await {
                 Ok(stats) => {
+                    report_compaction_room(&stats);
                     let mode = if is_full_run {
                         "Full compaction"
                     } else {
@@ -211,6 +223,10 @@ impl CompactionWorker {
                     if is_full_run {
                         last_full_date = Some(Local::now().date_naive());
                     }
+                }
+                // The monitor reports a poisoned index; the run only stops.
+                Err(e) if e.is_index_poisoned() => {
+                    warn!("Compaction stopped: the metadata index refuses writes");
                 }
                 Err(e) => {
                     error!("Compaction failed: {:?}", e);

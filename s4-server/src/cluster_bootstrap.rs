@@ -115,6 +115,10 @@ impl SharedStorageAdapter {
 
 #[async_trait::async_trait]
 impl StorageEngine for SharedStorageAdapter {
+    fn data_write_kind(&self, bucket: &str, key: &str) -> s4_core::storage::disk_guard::WriteKind {
+        crate::edition::storage_write_classifier().classify(bucket, key)
+    }
+
     async fn put_object(
         &self,
         bucket: &str,
@@ -605,18 +609,33 @@ impl MultipartReplicaStorage for SharedStorageAdapter {
         content_type: &str,
         metadata: &std::collections::HashMap<String, String>,
     ) -> Result<s4_core::types::IndexRecord, s4_core::error::StorageError> {
-        let storage = self.engine.read().await;
-        storage
-            .complete_multipart_native(
-                bucket,
-                key,
-                upload_id,
-                selected_parts,
-                s3_etag,
-                content_type,
-                metadata,
-            )
-            .await
+        // An RPC/coordinator timeout must not abandon a session in Completing.
+        let engine = self.engine.clone();
+        let (bucket, key, upload_id, s3_etag, content_type, metadata, selected_parts) = (
+            bucket.to_string(),
+            key.to_string(),
+            upload_id.to_string(),
+            s3_etag.to_string(),
+            content_type.to_string(),
+            metadata.clone(),
+            selected_parts.to_vec(),
+        );
+        tokio::spawn(async move {
+            let storage = engine.read().await;
+            storage
+                .complete_multipart_replica(
+                    &bucket,
+                    &key,
+                    &upload_id,
+                    &selected_parts,
+                    &s3_etag,
+                    &content_type,
+                    &metadata,
+                )
+                .await
+        })
+        .await
+        .map_err(|e| s4_core::StorageError::Database(format!("multipart completion task: {e}")))?
     }
 
     async fn abort_multipart_native(
@@ -805,6 +824,34 @@ pub async fn bootstrap_cluster(
     data_dir: &Path,
     cluster_limits: &ClusterLimits,
 ) -> Result<ClusterState> {
+    let placement = crate::edition::EcPlacementSettings::load(
+        cluster_config
+            .pool_storage_class()
+            .map_err(anyhow::Error::msg)?
+            .is_erasure_coded(),
+    )?;
+    bootstrap_cluster_with_placement(
+        cluster_config,
+        storage,
+        iam_directory,
+        data_dir,
+        cluster_limits,
+        &placement,
+    )
+    .await
+}
+
+/// Bootstrap with EC placement already validated before any service started.
+pub async fn bootstrap_cluster_with_placement(
+    cluster_config: &ClusterModeConfig,
+    storage: Arc<RwLock<BitcaskStorageEngine>>,
+    iam_directory: Option<Arc<IamDirectory>>,
+    data_dir: &Path,
+    cluster_limits: &ClusterLimits,
+    ec_placement: &crate::edition::EcPlacementSettings,
+) -> Result<ClusterState> {
+    // The CE build has no EC settings to consume, but keeps one bootstrap API.
+    let _ = ec_placement;
     // -----------------------------------------------------------------------
     // 1. Node identity
     // -----------------------------------------------------------------------
@@ -1035,11 +1082,13 @@ pub async fn bootstrap_cluster(
         Edition::Enterprise
     };
 
-    // Measured once here and re-measured by the gossip loop on every metadata
-    // tick. Without the first measurement the node would announce zeros until
-    // that tick, and a peer placing data in the meantime would read this node as
-    // having no measured room.
-    let node_capacity: Arc<dyn NodeCapacityProvider> = Arc::new(FilesystemCapacity::new(data_dir));
+    // Production copies the application's shared sample; gossip never performs
+    // a second measurement or resets its timestamp. Keep the physical provider
+    // for callers that bootstrap without an application-owned guard.
+    let node_capacity: Arc<dyn NodeCapacityProvider> = match storage.read().await.disk_guard() {
+        Some(guard) => Arc::new(s4_cluster::DiskGuardCapacity::new(guard.clone())),
+        None => Arc::new(FilesystemCapacity::new(data_dir)),
+    };
     let mut node_meta = NodeMeta {
         node_id,
         node_name,
@@ -1088,6 +1137,13 @@ pub async fn bootstrap_cluster(
     .map_err(|e| anyhow::anyhow!("Failed to start gossip service: {e}"))?;
 
     let gossip_handle = Arc::new(gossip_handle);
+    {
+        let engine = storage.read().await;
+        if let Some(guard) = engine.disk_guard() {
+            gossip_handle.set_disk_guard(guard.clone(), engine.data_admission_enabled());
+        }
+        gossip_handle.set_index_write_state(engine.index_write_state().clone());
+    }
     // Durable ownership is announced before waiting for new members, so a
     // blank node cannot mistake a grown configured roster for the old ring.
     if let Some(record) = &stored_generation {
@@ -1421,12 +1477,15 @@ pub async fn bootstrap_cluster(
 
             let ec_metadata_path = data_dir.parent().unwrap_or(data_dir).join("ec_metadata_db");
             let service = Arc::new(
-                s4_ee::ec_ops::EcOperationsService::open(
+                s4_ee::ec_ops::EcOperationsService::open_with_placement_config(
                     &ec_metadata_path,
                     cluster_cfg.pools[0].name.clone(),
                     ec_sets,
                     ec_layout.builder,
                     node_id,
+                    ec_placement.placement().ok_or_else(|| {
+                        anyhow::anyhow!("EC placement was not configured before startup")
+                    })?,
                 )
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
             );
@@ -1582,9 +1641,11 @@ pub async fn bootstrap_cluster(
     // This node's part in a growth answers once the placement it reports on
     // is built, below.
     let pool_move_slot = s4_cluster::PoolMoveSlot::default();
+    let multipart_transfer_slot = s4_cluster::rpc::server::MultipartTransferSlot::default();
     let mut rpc_server =
         NodeRpcServer::new(node_id, Arc::new(node_meta.clone()), gossip_handle.clone())
             .with_pool_move(pool_move_slot.clone())
+            .with_multipart_transfer(multipart_transfer_slot.clone())
             .with_replica_handler(replica_write.clone())
             .with_multipart_handler(replica_multipart)
             .with_read_handler(replica_read.clone())
@@ -1670,10 +1731,17 @@ pub async fn bootstrap_cluster(
     // file work that belongs off the runtime's threads.
     let hints = {
         let rpc_client = rpc_client.clone();
+        let guard = storage.read().await.disk_guard().cloned();
         Arc::new(
-            tokio::task::spawn_blocking(move || HintedHandoffManager::new(hint_config, rpc_client))
-                .await
-                .context("Failed to load the hint logs")?,
+            tokio::task::spawn_blocking(move || {
+                let manager = HintedHandoffManager::new(hint_config, rpc_client);
+                match guard {
+                    Some(guard) => manager.with_disk_guard(guard),
+                    None => manager,
+                }
+            })
+            .await
+            .context("Failed to load the hint logs")?,
         )
     };
 
@@ -1724,12 +1792,15 @@ pub async fn bootstrap_cluster(
     // -----------------------------------------------------------------------
     // A repair whose target is this node goes through the handler peers
     // reach it by, with the node's fences.
-    let read_repair = Arc::new(ReadRepairService::start_with_local_replica(
-        rpc_client.clone(),
-        node_id,
-        storage_engine.clone(),
-        replica_write.clone(),
-    ));
+    let read_repair = Arc::new(
+        ReadRepairService::start_with_local_replica(
+            rpc_client.clone(),
+            node_id,
+            storage_engine.clone(),
+            replica_write.clone(),
+        )
+        .with_hinted_handoff(hints.clone()),
+    );
 
     // -----------------------------------------------------------------------
     // 15. Create quorum coordinators
@@ -1744,6 +1815,7 @@ pub async fn bootstrap_cluster(
         node_id,
         cluster_cfg.epoch,
     ));
+    let _ = multipart_transfer_slot.set(upload_transfer.clone());
     let write_coordinator = Arc::new(
         QuorumWriteCoordinator::new(
             node_id,
@@ -1829,6 +1901,10 @@ pub async fn bootstrap_cluster(
         cluster_cfg.epoch,
     )
     .with_settle_time(write_timeouts.replica_write_timeout)
+    .with_local_replica(s4_cluster::repair::reconcile::LocalReplica {
+        write: replica_write.clone(),
+        read: replica_read.clone(),
+    })
     .with_multipart_transfer(upload_transfer.clone());
     background_handles.push(tokio::spawn(
         hints.run_maintenance(Some(hint_delivery), shutdown_rx.clone()),
@@ -2836,6 +2912,9 @@ mod multipart_tests;
 mod growth_tests;
 
 #[cfg(test)]
+mod disk_admission_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3252,6 +3331,241 @@ mod tests {
             .await
             .expect("the part read must be delegated, not refused by the trait default");
         assert_eq!(data, b"part");
+    }
+
+    #[tokio::test]
+    async fn disk_admission_replica_complete_reserves_before_completing_and_retry_is_not_deduplicated(
+    ) {
+        use s4_cluster::MultipartReplicaStorage;
+        use s4_core::storage::{
+            capacity::{CapacityError, CapacitySource, DiskCapacity},
+            disk_guard::{DiskGuard, DiskGuardConfig},
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Source(AtomicU64);
+        impl CapacitySource for Source {
+            fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+                Ok(DiskCapacity {
+                    total_bytes: 16 * 1024 * 1024,
+                    available_bytes: self.0.load(Ordering::SeqCst),
+                })
+            }
+        }
+        let source = Arc::new(Source(AtomicU64::new(12 * 1024 * 1024)));
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 1024 * 1024, Duration::from_secs(1)).unwrap(),
+                source.clone(),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = BitcaskStorageEngine::new(
+            dir.path().join("volumes"),
+            dir.path().join("metadata"),
+            1024 * 1024,
+            4096,
+            true,
+        )
+        .await
+        .unwrap()
+        .with_write_admission(guard.clone());
+        let adapter = Arc::new(SharedStorageAdapter::new(Arc::new(RwLock::new(engine))));
+        adapter
+            .create_multipart_session("upload", "bucket", "key", "text/plain", &HashMap::new())
+            .await
+            .unwrap();
+        adapter
+            .upload_multipart_part_streaming(
+                "upload",
+                1,
+                Box::new(std::io::Cursor::new(b"part".to_vec())),
+                4,
+            )
+            .await
+            .unwrap();
+        let handler =
+            ReplicaMultipartHandler::new(adapter.clone(), Arc::new(IdempotencyTracker::new()), 1);
+        let inspected = handler
+            .handle_inspect(
+                &s4_cluster::rpc::proto::InspectMultipartUploadReplicaRequest {
+                    bucket: "bucket".into(),
+                    key: "key".into(),
+                    upload_id: "upload".into(),
+                    topology_epoch: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(inspected.success);
+        let request = s4_cluster::rpc::proto::CompleteMultipartUploadReplicaRequest {
+            bucket: "bucket".into(),
+            key: "key".into(),
+            upload_id: "upload".into(),
+            selected_part_records: inspected.part_records,
+            s3_etag: "multipart-etag".into(),
+            content_type: "text/plain".into(),
+            operation_id: 123u128.to_be_bytes().to_vec(),
+            topology_epoch: 1,
+            ..Default::default()
+        };
+        source.0.store(512 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert!(matches!(
+            handler.handle_complete(&request).await,
+            Err(s4_cluster::ClusterError::NoRoom(_))
+        ));
+        assert_eq!(
+            adapter.get_multipart_session("upload").await.unwrap().state,
+            s4_core::types::composite::MultipartUploadState::Open
+        );
+        assert_eq!(
+            adapter.list_multipart_parts("upload").await.unwrap().len(),
+            1
+        );
+        assert!(adapter.head_object("bucket", "key").await.is_err());
+        source.0.store(12 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert!(handler.handle_complete(&request).await.unwrap().success);
+        assert_eq!(
+            adapter.get_object("bucket", "key").await.unwrap().0,
+            b"part"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_multipart_transfer_keeps_local_and_remote_abort_no_room_retryable() {
+        use s4_cluster::{rebalance::MultipartTransfer, MultipartReplicaStorage};
+        use s4_core::storage::{
+            capacity::{CapacityError, CapacitySource, DiskCapacity},
+            disk_guard::{DiskGuard, DiskGuardConfig},
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Source(AtomicU64);
+        impl CapacitySource for Source {
+            fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+                Ok(DiskCapacity {
+                    total_bytes: 16 * 1024 * 1024,
+                    available_bytes: self.0.load(Ordering::SeqCst),
+                })
+            }
+        }
+        let source = Arc::new(Source(AtomicU64::new(12 * 1024 * 1024)));
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 1024 * 1024, Duration::from_secs(1)).unwrap(),
+                source.clone(),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = BitcaskStorageEngine::new(
+            dir.path().join("volumes"),
+            dir.path().join("metadata"),
+            1024 * 1024,
+            4096,
+            true,
+        )
+        .await
+        .unwrap()
+        .with_write_admission(guard.clone());
+        let adapter = Arc::new(SharedStorageAdapter::new(Arc::new(RwLock::new(engine))));
+        adapter
+            .create_multipart_session("upload", "bucket", "key", "text/plain", &HashMap::new())
+            .await
+            .unwrap();
+        let meta = NodeMeta {
+            node_id: NodeId(2),
+            node_name: "multipart-full".into(),
+            pool_id: PoolId(1),
+            topology_epoch: 1,
+            protocol_version: PROTOCOL_VERSION,
+            capacity: Default::default(),
+            started_at: 0,
+            s4_version: "test".into(),
+            edition: s4_cluster::Edition::Community,
+            addr: s4_cluster::NodeAddr {
+                grpc_addr: "127.0.0.1:29231".parse().unwrap(),
+                http_addr: "127.0.0.1:0".parse().unwrap(),
+                gossip_addr: "127.0.0.1:0".parse().unwrap(),
+            },
+        };
+        let server = NodeRpcServer::new(
+            NodeId(2),
+            Arc::new(meta.clone()),
+            Arc::new(GossipHandle::new_for_testing(HashMap::new())),
+        )
+        .with_multipart_handler(Arc::new(ReplicaMultipartHandler::new(
+            adapter.clone(),
+            Arc::new(IdempotencyTracker::new()),
+            1,
+        )))
+        .start(RpcServerConfig {
+            bind_addr: meta.addr.grpc_addr,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let config = s4_cluster::ClusterConfig {
+            epoch: 1,
+            pools: vec![s4_cluster::PoolConfig {
+                pool_id: PoolId(1),
+                name: "test".into(),
+                nodes: vec![meta.addr.clone()],
+                replication_factor: Some(1),
+                write_quorum: Some(1),
+                read_quorum: Some(1),
+                storage_class: s4_core::types::StorageClass::Standard,
+            }],
+            ..Default::default()
+        };
+        let router = Arc::new(
+            PlacementRouter::from_pool_node_ids(
+                &config,
+                NodeId(1),
+                BucketPlacement::from_entries([("bucket".into(), PoolId(1))]),
+                &HashMap::from([(PoolId(1), vec![NodeId(2)])]),
+            )
+            .unwrap(),
+        );
+        let client = Arc::new(NodeClient::new(
+            Arc::new(GossipHandle::new_for_testing(HashMap::from([(
+                NodeId(2),
+                s4_cluster::gossip::NodeState {
+                    meta,
+                    status: s4_cluster::NodeStatus::Alive,
+                    last_seen: std::time::Instant::now(),
+                },
+            )]))),
+            NodeClientConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        ));
+        let transfer = MultipartTransfer::new(adapter.clone(), client, router, NodeId(1), 1);
+        source.0.store(0, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        for target in [NodeId(1), NodeId(2)] {
+            assert!(matches!(
+                transfer.abort_stale(target, "bucket", "key", "upload").await,
+                Err(s4_cluster::ClusterError::NoRoom(_))
+            ));
+            assert_eq!(
+                adapter.get_multipart_session("upload").await.unwrap().state,
+                s4_core::types::composite::MultipartUploadState::Open
+            );
+        }
+        source.0.store(12 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        transfer.abort_stale(NodeId(2), "bucket", "key", "upload").await.unwrap();
+        assert!(matches!(
+            adapter.get_multipart_session("upload").await,
+            Err(s4_core::StorageError::MultipartUploadNotFound { .. })
+        ));
+        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]

@@ -31,5 +31,7 @@
 pub mod compactor;
 pub mod scrubber;
 
-pub use compactor::{CompactionConfig, CompactionResult, CompactionStats, VolumeCompactor};
+pub use compactor::{
+    CompactionConfig, CompactionResult, CompactionStats, CrashPoint, NoRoomSkip, VolumeCompactor,
+};
 pub use scrubber::{ScrubResult, VolumeScrubber};

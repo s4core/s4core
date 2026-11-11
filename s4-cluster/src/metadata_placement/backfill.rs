@@ -203,6 +203,10 @@ impl BackfillPass for Backfill {
                 match settled {
                     Settled::InStep if brought > 0 => report.copied += 1,
                     Settled::InStep | Settled::NotOurs => report.already += 1,
+                    Settled::DeferredIndexPoisoned(why) | Settled::DeferredNoRoom(why) => {
+                        report.unconfirmed += 1;
+                        debug!(key = %entry.key, %why, "backfill waits for disk space");
+                    }
                     Settled::Ambiguous(why) => {
                         debug!(key = %entry.key, %why, "backfill left an unconfirmed copy");
                         report.unconfirmed += 1;

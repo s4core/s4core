@@ -2926,6 +2926,7 @@ dependencies = [
  "futures",
  "hex",
  "md-5",
+ "rustix",
  "s4-compactor",
  "serde",
  "serde_json",

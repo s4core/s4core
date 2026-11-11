@@ -18,6 +18,7 @@ pub mod admin_auth;
 pub mod auth;
 pub mod aws_chunked;
 pub mod iam_auth;
+pub mod index_write;
 pub mod logging;
 pub mod metrics;
 
@@ -28,5 +29,6 @@ pub use aws_chunked::{
     validate_decoded_content_length,
 };
 pub use iam_auth::iam_auth_middleware;
+pub use index_write::{refuse_admin_writes_of_a_poisoned_index, refuse_writes_of_a_poisoned_index};
 pub use logging::logging_middleware;
 pub use metrics::metrics_middleware;

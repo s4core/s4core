@@ -95,6 +95,40 @@ impl Drop for PortClaim {
 /// The bucket every test pool holds.
 pub(crate) const BUCKET: &str = "bucket";
 
+pub(crate) struct DiskSource(pub(crate) std::sync::atomic::AtomicU64);
+impl s4_core::storage::capacity::CapacitySource for DiskSource {
+    fn measure(
+        &self,
+    ) -> Result<s4_core::storage::capacity::DiskCapacity, s4_core::storage::capacity::CapacityError>
+    {
+        Ok(s4_core::storage::capacity::DiskCapacity {
+            total_bytes: 16 * 1024 * 1024,
+            available_bytes: self.0.load(std::sync::atomic::Ordering::SeqCst),
+        })
+    }
+}
+pub(crate) async fn controlled_disk() -> (
+    Arc<s4_core::storage::disk_guard::DiskGuard>,
+    Arc<DiskSource>,
+) {
+    let source = Arc::new(DiskSource(std::sync::atomic::AtomicU64::new(512 * 1024)));
+    let guard = Arc::new(
+        s4_core::storage::disk_guard::DiskGuard::new(
+            s4_core::storage::disk_guard::DiskGuardConfig::new(
+                0.7,
+                0.0,
+                1024 * 1024,
+                std::time::Duration::from_secs(1),
+            )
+            .unwrap(),
+            source.clone(),
+        )
+        .unwrap(),
+    );
+    guard.refresh().await.unwrap();
+    (guard, source)
+}
+
 /// Whether a replica of the pool runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Replica {
@@ -200,6 +234,7 @@ pub(crate) async fn put_with_hlc(
 /// them, or `horizon` for one that held data from before tombstones.
 async fn open_storage(
     horizon: Option<HlcTimestamp>,
+    guard: Option<Arc<s4_core::storage::disk_guard::DiskGuard>>,
 ) -> (Arc<BitcaskStorageEngine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let open = |version_digests| {
@@ -216,6 +251,10 @@ async fn open_storage(
         drop(open(false).await.unwrap());
     }
     let storage = open(true).await.unwrap();
+    let storage = match guard {
+        Some(guard) => storage.with_write_admission(guard),
+        None => storage,
+    };
     let settled = storage
         .index_db()
         .settle_tombstone_horizon(horizon.unwrap_or_else(|| at(1)).into())
@@ -243,7 +282,15 @@ impl TestPool {
         base_port: u16,
         horizons: [Option<HlcTimestamp>; 3],
     ) -> Self {
-        Self::build(node_2, node_3, base_port, horizons, None).await
+        Self::build(
+            node_2,
+            node_3,
+            base_port,
+            horizons,
+            None,
+            [None, None, None],
+        )
+        .await
     }
 
     /// Starts the pool with nodes 2 and 3 as given, moving its bucket
@@ -254,7 +301,23 @@ impl TestPool {
         base_port: u16,
         moving: TestMove,
     ) -> Self {
-        Self::build(node_2, node_3, base_port, [None; 3], Some(moving)).await
+        Self::build(
+            node_2,
+            node_3,
+            base_port,
+            [None; 3],
+            Some(moving),
+            [None, None, None],
+        )
+        .await
+    }
+
+    /// Real RPC pool with independently controlled physical admission per node.
+    pub(crate) async fn start_with_guards(
+        base_port: u16,
+        guards: [Option<Arc<s4_core::storage::disk_guard::DiskGuard>>; 3],
+    ) -> Self {
+        Self::build(Replica::Up, Replica::Up, base_port, [None; 3], None, guards).await
     }
 
     async fn build(
@@ -263,6 +326,7 @@ impl TestPool {
         base_port: u16,
         horizons: [Option<HlcTimestamp>; 3],
         moving: Option<TestMove>,
+        guards: [Option<Arc<s4_core::storage::disk_guard::DiskGuard>>; 3],
     ) -> Self {
         let ports = PortClaim::take(base_port);
         let stage_cells = moving.map(|moving| moving.stages.map(StageCell::new));
@@ -311,8 +375,8 @@ impl TestPool {
 
         let mut storages = Vec::with_capacity(3);
         let mut dirs = Vec::with_capacity(3);
-        for horizon in horizons {
-            let (storage, dir) = open_storage(horizon).await;
+        for (horizon, guard) in horizons.into_iter().zip(guards) {
+            let (storage, dir) = open_storage(horizon, guard).await;
             storages.push(storage);
             dirs.push(dir);
         }
@@ -524,16 +588,19 @@ impl TestPool {
 
     /// A write coordinator on node 1, storing its hints under `hints_dir`.
     pub(crate) fn write_coordinator(&self, hints_dir: &std::path::Path) -> QuorumWriteCoordinator {
+        let manager =
+            HintedHandoffManager::new(HintedHandoffConfig::new(hints_dir), self.rpc_client.clone());
+        let manager = match self.storage(1).disk_guard() {
+            Some(guard) => manager.with_disk_guard(guard.clone()),
+            None => manager,
+        };
         QuorumWriteCoordinator::new(
             NodeId(1),
             self.storage(1).clone(),
             self.rpc_client.clone(),
             self.router.clone(),
             Arc::new(HybridClock::new(NodeId(1))),
-            Arc::new(HintedHandoffManager::new(
-                HintedHandoffConfig::new(hints_dir),
-                self.rpc_client.clone(),
-            )),
+            Arc::new(manager),
             &self.config,
             WriteTimeouts::default(),
         )
@@ -860,6 +927,53 @@ async fn a_read_of_an_object_moved_into_its_set_says_so() {
     );
 }
 
+/// Tiering can remove hot bytes after the coordinator selected their digest.
+async fn read_racing_hot_copy_detachment(streaming: bool, port: u16) {
+    let pool = TestPool::start(Replica::Up, Replica::Up, port).await;
+    for node in 1..=3 {
+        pool.put(node, "transcoded", b"hot bytes", at(100)).await;
+    }
+    let read = pool.read_coordinator();
+    let storages = pool.storages.clone();
+    read.before_next_fetch(Box::pin(async move {
+        for storage in storages {
+            assert!(storage
+                .detach_object_data_if_hlc(
+                    BUCKET,
+                    "transcoded",
+                    100,
+                    0,
+                    7,
+                    s4_core::types::ObjectLayout::ErasureCoded {
+                        erasure_set_id: 11,
+                        topology_epoch: 1
+                    }
+                )
+                .await
+                .unwrap());
+        }
+    }));
+    let error = if streaming {
+        read.read_stream(BUCKET, "transcoded", None).await.err()
+    } else {
+        read.read(BUCKET, "transcoded").await.err()
+    };
+    assert!(
+        matches!(error, Some(crate::ClusterError::ErasureCodedOnly { .. })),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_open_racing_hot_copy_detachment_reselects_the_ec_layout() {
+    read_racing_hot_copy_detachment(true, 29270).await;
+}
+
+#[tokio::test]
+async fn a_buffered_read_racing_hot_copy_detachment_reselects_the_ec_layout() {
+    read_racing_hot_copy_detachment(false, 29280).await;
+}
+
 /// Additional mutation paths that must preserve both generation quorums.
 #[cfg(test)]
 mod pool_growth_mutation_paths {
@@ -868,11 +982,150 @@ mod pool_growth_mutation_paths {
     use s4_core::types::{IndexRecord, ObjectLayout};
     use std::time::Duration;
 
+    struct TestMultipart(Arc<BitcaskStorageEngine>);
+
+    #[async_trait::async_trait]
+    impl crate::replica::MultipartReplicaStorage for TestMultipart {
+        async fn create_multipart_session(
+            &self,
+            upload_id: &str,
+            bucket: &str,
+            key: &str,
+            content_type: &str,
+            metadata: &std::collections::HashMap<String, String>,
+        ) -> Result<(), s4_core::error::StorageError> {
+            let storage = &self.0;
+            storage
+                .create_multipart_session(upload_id, bucket, key, content_type, metadata)
+                .await
+        }
+
+        async fn get_multipart_session(
+            &self,
+            upload_id: &str,
+        ) -> Result<s4_core::types::composite::MultipartUploadSession, s4_core::error::StorageError>
+        {
+            let storage = &self.0;
+            storage.get_multipart_session(upload_id).await
+        }
+
+        async fn upload_multipart_part_streaming(
+            &self,
+            upload_id: &str,
+            part_number: u32,
+            reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            content_length: u64,
+        ) -> Result<s4_core::types::composite::MultipartPartRecord, s4_core::error::StorageError>
+        {
+            let storage = &self.0;
+            storage
+                .upload_part_streaming(upload_id, part_number, reader, content_length)
+                .await
+                .map(|result| result.record)
+        }
+
+        async fn list_multipart_parts(
+            &self,
+            upload_id: &str,
+        ) -> Result<Vec<s4_core::types::composite::MultipartPartRecord>, s4_core::error::StorageError>
+        {
+            let storage = &self.0;
+            storage.list_multipart_parts(upload_id)
+        }
+
+        async fn mark_session_completing(
+            &self,
+            upload_id: &str,
+        ) -> Result<s4_core::types::composite::MultipartUploadSession, s4_core::error::StorageError>
+        {
+            let storage = &self.0;
+            storage.mark_session_completing(upload_id).await
+        }
+
+        async fn revert_session_to_open(
+            &self,
+            upload_id: &str,
+        ) -> Result<(), s4_core::error::StorageError> {
+            let storage = &self.0;
+            storage.revert_session_to_open(upload_id).await
+        }
+
+        async fn complete_multipart_native(
+            &self,
+            bucket: &str,
+            key: &str,
+            upload_id: &str,
+            selected_parts: &[s4_core::types::composite::MultipartPartRecord],
+            s3_etag: &str,
+            content_type: &str,
+            metadata: &std::collections::HashMap<String, String>,
+        ) -> Result<s4_core::types::IndexRecord, s4_core::error::StorageError> {
+            self.0
+                .complete_multipart_replica(
+                    bucket,
+                    key,
+                    upload_id,
+                    selected_parts,
+                    s3_etag,
+                    content_type,
+                    metadata,
+                )
+                .await
+        }
+
+        async fn abort_multipart_native(
+            &self,
+            upload_id: &str,
+        ) -> Result<(), s4_core::error::StorageError> {
+            let storage = &self.0;
+            storage.abort_multipart_native(upload_id).await
+        }
+
+        async fn current_key_version(
+            &self,
+            bucket: &str,
+            key: &str,
+        ) -> Result<s4_core::KeyVersion, s4_core::error::StorageError> {
+            let storage = &self.0;
+            storage.key_version(bucket, key).await
+        }
+
+        async fn list_multipart_sessions_after(
+            &self,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<
+            Vec<s4_core::types::composite::MultipartUploadSession>,
+            s4_core::error::StorageError,
+        > {
+            let storage = &self.0;
+            storage.list_multipart_sessions_after(after, limit)
+        }
+
+        async fn read_multipart_part(
+            &self,
+            upload_id: &str,
+            part_number: u32,
+        ) -> Result<
+            (s4_core::types::composite::MultipartPartRecord, Vec<u8>),
+            s4_core::error::StorageError,
+        > {
+            let storage = &self.0;
+            storage.read_multipart_part(upload_id, part_number).await
+        }
+    }
+
     struct GrowingPool {
         storages: Vec<Arc<BitcaskStorageEngine>>,
         router: Arc<PlacementRouter>,
         coordinator: QuorumWriteCoordinator,
+        config: ClusterConfig,
+        record: PoolGenerationRecord,
+        gossip: Arc<GossipHandle>,
+        client: Arc<NodeClient>,
         down: Vec<u128>,
+        hints: Arc<HintedHandoffManager>,
+        transfer: Arc<crate::rebalance::MultipartTransfer>,
         _servers: Vec<RpcServerHandle>,
         _dirs: Vec<tempfile::TempDir>,
         _ports: PortClaim,
@@ -884,6 +1137,15 @@ mod pool_growth_mutation_paths {
         }
 
         async fn start_for_local(base_port: u16, down: &[u128], local: NodeId) -> Self {
+            Self::start_guarded(base_port, down, local, None).await
+        }
+
+        async fn start_guarded(
+            base_port: u16,
+            down: &[u128],
+            local: NodeId,
+            guard: Option<Arc<s4_core::storage::disk_guard::DiskGuard>>,
+        ) -> Self {
             let ports: Vec<_> = (2..=6).map(|node| base_port + node).collect();
             {
                 let mut used = PORTS_IN_USE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -926,7 +1188,8 @@ mod pool_growth_mutation_paths {
             let mut servers = Vec::new();
             let mut members = HashMap::new();
             for node in 1..=6 {
-                let (storage, dir) = open_storage(None).await;
+                let (storage, dir) =
+                    open_storage(None, if node == 4 { guard.clone() } else { None }).await;
                 if node > 1 {
                     members.insert(
                         NodeId(node),
@@ -955,6 +1218,25 @@ mod pool_growth_mutation_paths {
                                 )
                                 .with_placement_generation(2),
                             ))
+                            .with_multipart_handler(Arc::new(
+                                crate::replica::ReplicaMultipartHandler::new(
+                                    Arc::new(TestMultipart(storage.clone())),
+                                    Arc::new(IdempotencyTracker::new()),
+                                    config.epoch,
+                                )
+                                .with_placement_generation(2),
+                            ))
+                            .with_read_handler(Arc::new(ReplicaReadHandler::new(
+                                storage.clone(),
+                                config.epoch,
+                            )))
+                            .with_anti_entropy(Arc::new(AntiEntropyResponder::new(
+                                storage.clone(),
+                                PlacementStrategy::new((1..=6).map(NodeId).collect(), 3).unwrap(),
+                                NodeId(node),
+                                pool_id,
+                                config.epoch,
+                            )))
                             .start(RpcServerConfig {
                                 bind_addr: addr(node).grpc_addr,
                                 ..Default::default()
@@ -969,7 +1251,7 @@ mod pool_growth_mutation_paths {
             }
             let gossip = Arc::new(GossipHandle::new_for_testing(members));
             let client = Arc::new(NodeClient::new(
-                gossip,
+                gossip.clone(),
                 NodeClientConfig {
                     max_retries: 0,
                     connect_timeout: Duration::from_secs(2),
@@ -1000,25 +1282,40 @@ mod pool_growth_mutation_paths {
                 client.clone(),
             ));
             dirs.push(hint_dir);
+            let transfer = Arc::new(crate::rebalance::MultipartTransfer::new(
+                Arc::new(TestMultipart(storages[0].clone())),
+                client.clone(),
+                router.clone(),
+                local,
+                config.epoch,
+            ));
             let coordinator = QuorumWriteCoordinator::new(
                 local,
                 storages[0].clone(),
-                client,
+                client.clone(),
                 router.clone(),
                 Arc::new(HybridClock::new(local)),
-                hints,
+                hints.clone(),
                 &config,
                 WriteTimeouts {
                     quorum_timeout: Duration::from_secs(10),
                     replica_write_timeout: Duration::from_secs(5),
                 },
             )
-            .with_placement_generation(2);
+            .with_placement_generation(2)
+            .with_multipart_storage(Arc::new(TestMultipart(storages[0].clone())))
+            .with_upload_transfer(transfer.clone());
             Self {
                 storages,
                 router,
                 coordinator,
+                config,
+                record,
+                gossip,
+                client,
                 down: down.to_vec(),
+                hints,
+                transfer,
                 _servers: servers,
                 _dirs: dirs,
                 _ports: ports,
@@ -1108,6 +1405,229 @@ mod pool_growth_mutation_paths {
         record.hlc_timestamp = 100;
         record.origin_node_id = 7;
         record.into_erasure_coded(11, 1)
+    }
+
+    async fn seed_upload(pool: &GrowingPool, key: &str) -> String {
+        let upload = format!("upload-{key}");
+        for storage in &pool.storages[..3] {
+            storage
+                .create_multipart_session(&upload, BUCKET, key, "text/plain", &HashMap::new())
+                .await
+                .unwrap();
+            storage
+                .upload_part_streaming(&upload, 1, Box::new(std::io::Cursor::new(b"first")), 5)
+                .await
+                .unwrap();
+        }
+        upload
+    }
+
+    #[tokio::test]
+    async fn pool_growth_multipart_ignores_unanswered_replica_when_joint_quorums_are_available() {
+        let pool = GrowingPool::start(29230, &[6]).await;
+        let key = pool.key("multipart-down");
+        let upload = seed_upload(&pool, &key).await;
+        let part = pool
+            .coordinator
+            .upload_multipart_part(BUCKET, &key, &upload, 1, b"new part".to_vec())
+            .await
+            .unwrap();
+        pool.coordinator
+            .complete_multipart_upload(BUCKET, &key, &upload, &[(1, part.part_record.etag_md5_hex)])
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.hints.pending(NodeId(6)).await < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pool.storages[3].get_object(BUCKET, &key).await.unwrap().0,
+            b"new part"
+        );
+        assert_eq!(
+            pool.storages[4].get_object(BUCKET, &key).await.unwrap().0,
+            b"new part"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_growth_multipart_keeps_unavailable_quorum_as_503() {
+        let pool = GrowingPool::start(29240, &[5, 6]).await;
+        let key = pool.key("multipart-no-quorum");
+        let upload = seed_upload(&pool, &key).await;
+        let result = pool
+            .coordinator
+            .upload_multipart_part(BUCKET, &key, &upload, 1, b"part".to_vec())
+            .await;
+        assert!(
+            matches!(result, Err(crate::ClusterError::QuorumNotMet { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_growth_multipart_explicit_unanswered_target_is_not_confirmed() {
+        let pool = GrowingPool::start(29250, &[6]).await;
+        let key = pool.key("multipart-explicit");
+        let upload = seed_upload(&pool, &key).await;
+        assert!(matches!(
+            pool.transfer.bring_to(BUCKET, &key, &upload, Some(&[NodeId(6)])).await,
+            crate::rebalance::UploadHandedOver::Failed(_)
+        ));
+        assert!(matches!(
+            pool.transfer.bring_to(BUCKET, &key, &upload, None).await,
+            crate::rebalance::UploadHandedOver::InStep { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pool_growth_multipart_a_replica_stopping_after_inspection_does_not_break_quorum() {
+        let mut pool = GrowingPool::start(29290, &[]).await;
+        let key = pool.key("multipart-stopping");
+        let upload = seed_upload(&pool, &key).await;
+        let stopped = pool._servers.pop().unwrap(); // node 6, initially responsive
+        pool.transfer.before_next_transfer(Box::pin(async move {
+            stopped.shutdown().await.unwrap();
+        }));
+        pool.coordinator
+            .upload_multipart_part(BUCKET, &key, &upload, 1, b"new part".to_vec())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pool.hints.pending(NodeId(6)).await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pool_growth_multipart_no_room_during_part_handover_still_returns_507() {
+        let (guard, source) = controlled_disk().await;
+        let pool = GrowingPool::start_guarded(29260, &[], NodeId(1), Some(guard.clone())).await;
+        let key = pool.key("multipart-full");
+        let upload = seed_upload(&pool, &key).await;
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        pool.storages[3]
+            .create_multipart_session(&upload, BUCKET, &key, "text/plain", &HashMap::new())
+            .await
+            .unwrap();
+        source.0.store(512 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let result = pool
+            .coordinator
+            .upload_multipart_part(BUCKET, &key, &upload, 1, b"part".to_vec())
+            .await;
+        assert!(
+            matches!(result, Err(crate::ClusterError::InsufficientCapacity(_))),
+            "{result:?}"
+        );
+        assert!(pool.storages[3].list_multipart_parts(&upload).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disk_admission_pool_growth_cannot_verify_or_cut_over_a_range_with_a_full_new_owner() {
+        use crate::placement_fence::PlacementFloor;
+        use crate::rebalance::{
+            progress::MemoryProgressStore,
+            transition::{PoolTransition, TransitionParts},
+            verify::{QuorumRecords, RangeCheck, RangeVerifier, TransitionConfig},
+        };
+        let (guard, source) = controlled_disk().await;
+        let pool = GrowingPool::start_guarded(29160, &[], NodeId(1), Some(guard.clone())).await;
+        let key = pool.key("cannot-cut-over");
+        for node in 0..3 {
+            put_with_hlc(&pool.storages[node], &key, b"confirmed old bytes", at(100)).await;
+        }
+        let read = Arc::new(QuorumReadCoordinator::new(
+            NodeId(1),
+            pool.storages[0].clone(),
+            pool.client.clone(),
+            pool.router.clone(),
+            Arc::new(HybridClock::new(NodeId(1))),
+            Arc::new(ReadRepairService::start_with_capacity(
+                pool.client.clone(),
+                16,
+            )),
+            &pool.config,
+            ReadTimeouts::default(),
+        ));
+        let reconciler = Arc::new(
+            Reconciler::new(
+                read.clone(),
+                pool.client.clone(),
+                pool.gossip.clone(),
+                NodeId(1),
+                pool.config.epoch,
+            )
+            .with_local_replica(LocalReplica {
+                read: Arc::new(ReplicaReadHandler::new(
+                    pool.storages[0].clone(),
+                    pool.config.epoch,
+                )),
+                write: Arc::new(ReplicaWriteHandler::new(
+                    pool.storages[0].clone(),
+                    Arc::new(IdempotencyTracker::new()),
+                    pool.config.epoch,
+                )),
+            }),
+        );
+        let transition = Arc::new(
+            PoolTransition::new(TransitionParts {
+                record: pool.record.clone(),
+                local: NodeId(1),
+                ranges: pool.router.generation_ranges(&PoolId(1)).unwrap().clone(),
+                floor: PlacementFloor::new(2),
+                index: pool.storages[0].index_db().clone(),
+                store: Arc::new(MemoryProgressStore::default()),
+                gossip: pool.gossip.clone(),
+                hints: None,
+                clock: Arc::new(HybridClock::new(NodeId(1))),
+            })
+            .unwrap(),
+        );
+        let ranges = transition.ranges().snapshot();
+        let position = s4_core::ring_position_of(&format!("{BUCKET}/{key}"));
+        let range = ranges.iter().find(|range| range.contains(position)).unwrap();
+        let records = Arc::new(QuorumRecords::new(read.clone(), Arc::new(pool.coordinator)));
+        let verifier = RangeVerifier::new(
+            transition.clone(),
+            pool.router.clone(),
+            pool.client.clone(),
+            pool.gossip.clone(),
+            records,
+            read,
+            reconciler,
+            pool.storages[0].clone(),
+            TransitionConfig::default(),
+        );
+        assert!(matches!(
+            verifier.verify_range(range, &std::collections::HashSet::new()).await,
+            RangeCheck::NotYet(_)
+        ));
+        assert_ne!(
+            transition.ranges().range_at(position).state,
+            crate::placement::RangeState::CutOver
+        );
+        assert!(pool.storages[0].get_object(BUCKET, &key).await.is_ok());
+        assert!(pool.storages[3].head_object(BUCKET, &key).await.is_err());
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        // First pass copies missing data; only the subsequent digest pass can certify it.
+        let _ = verifier.verify_range(range, &std::collections::HashSet::new()).await;
+        assert_eq!(
+            verifier.verify_range(range, &std::collections::HashSet::new()).await,
+            RangeCheck::Verified
+        );
+        assert_eq!(
+            pool.storages[3].get_object(BUCKET, &key).await.unwrap().0,
+            b"confirmed old bytes"
+        );
     }
 
     #[tokio::test]

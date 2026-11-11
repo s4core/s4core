@@ -308,6 +308,12 @@ pub struct TombstoneRef {
 ///   `BitcaskStorageEngine` can detect these inconsistencies.
 #[async_trait]
 pub trait StorageEngine: Send + Sync {
+    /// Trusted physical namespace class, shared by admission and cluster routing.
+    fn data_write_kind(&self, bucket: &str, key: &str) -> crate::storage::disk_guard::WriteKind {
+        use crate::storage::write_admission::DataWriteClassifier;
+        crate::storage::write_admission::NamespaceWriteClassifier.classify(bucket, key)
+    }
+
     /// Writes an object to storage.
     ///
     /// # Arguments

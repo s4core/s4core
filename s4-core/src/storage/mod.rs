@@ -15,17 +15,22 @@
 //! Storage engine implementation.
 
 pub mod bitcask;
+pub mod capacity;
 pub mod dedup;
+pub mod disk_guard;
 pub mod engine;
 pub mod index;
+pub mod index_health;
 pub mod journal;
 pub mod migration;
 pub mod placement;
 pub mod recovery;
+pub mod relocation;
 pub mod version_digest;
 pub mod version_index;
 pub mod versioning;
 pub mod volume;
+pub mod write_admission;
 
 pub use bitcask::BitcaskStorageEngine;
 pub use dedup::{DedupEntry, Deduplicator};
@@ -35,20 +40,24 @@ pub use engine::{
     StateMachine, StorageEngine, StreamingPutResult, TombstoneRef, VolumeFileInfo,
     FORCE_PHYSICAL_WRITE_METADATA_KEY, REPAIRED_ETAG_METADATA_KEY,
 };
+pub use index::RelocationBarrier;
 pub use index::{
     BatchAction, BatchOp, IndexDb, IndexOptions, KeyspaceId, LiveDataRefs, VersionDigestCheck,
     VersionDigestsOpening,
 };
+pub use index_health::IndexWriteState;
 pub use journal::{JournalEntry, JournalEventType, MetadataJournal};
 pub use placement::{ring_position, ring_position_of, PlacementGroupId};
 pub use recovery::{recover_index, recover_index_from_volumes};
+pub use relocation::{Relocated, RelocationTable};
 pub use version_digest::{
     EtagRank, TombstoneHorizon, VersionDigest, VersionDigestEntry, VersionKind, VersionRank,
     VERSION_DIGESTS_FORMAT,
 };
 pub use version_index::VersionList;
 pub use versioning::{generate_version_id, is_null_version, NULL_VERSION_ID};
-pub use volume::{VolumeReader, VolumeWriter};
+pub use volume::{sync_directory, VolumeReader, VolumeWriter};
+pub use write_admission::CompactionBudget;
 
 #[cfg(test)]
 mod crash_tests;

@@ -102,6 +102,8 @@ fn strip_trailing_slash(uri: &Uri) -> Option<Uri> {
 
 /// Main application.
 pub struct App {
+    disk_monitor: Option<crate::disk_monitor::DiskMonitor>,
+    ec_placement: edition::EcPlacementSettings,
     config: Config,
     /// Storage engine.
     storage: BitcaskStorageEngine,
@@ -131,6 +133,15 @@ impl App {
 
         // Validate cluster configuration early
         config.cluster.validate().map_err(|e| anyhow::anyhow!(e))?;
+        config.disk.validate()?;
+        let ec_placement = edition::EcPlacementSettings::load(
+            config.cluster.is_cluster()
+                && config
+                    .cluster
+                    .pool_storage_class()
+                    .map_err(anyhow::Error::msg)?
+                    .is_erasure_coded(),
+        )?;
 
         // Decide the admin JWT secret before touching storage: a secret that is
         // too short, or a cluster node without the shared one, stops here.
@@ -202,10 +213,12 @@ impl App {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::create_dir_all(&config.storage.data_path).await?;
+        let disk_monitor =
+            crate::disk_monitor::DiskMonitor::for_storage(&config, &ec_placement).await?;
 
         // Initialize storage engine. A cluster node keeps the version digest
         // of every replicated key, which anti-entropy compares replicas by.
-        let storage = BitcaskStorageEngine::open(
+        let mut storage = BitcaskStorageEngine::open(
             &config.storage.data_path,
             &config.storage.metadata_path,
             config.tuning.volume_size_mb * 1024 * 1024, // Convert MB to bytes
@@ -216,6 +229,11 @@ impl App {
             },
         )
         .await?;
+        storage = storage.with_data_write_classifier(crate::edition::storage_write_classifier());
+        if let Some(monitor) = &disk_monitor {
+            storage = storage.with_write_admission(monitor.guard().clone());
+            monitor.watch_index(storage.index_db().clone());
+        }
         // Opening without digests is also used by rollback maintenance. Only
         // a real single-server start records the intent to serve single writes.
         if config.cluster.is_single() || (config.cluster.is_cluster() && !has_cluster_identity) {
@@ -248,6 +266,8 @@ impl App {
         info!("Storage engine initialized successfully");
 
         Ok(Self {
+            disk_monitor,
+            ec_placement,
             config,
             storage,
             cluster_limits,
@@ -263,7 +283,7 @@ impl App {
     ///
     /// If TLS is configured via `S4_TLS_CERT` and `S4_TLS_KEY` environment variables,
     /// the server will use HTTPS. Otherwise, it runs as HTTP.
-    pub async fn run(self) -> Result<()> {
+    pub async fn run(mut self) -> Result<()> {
         // Validate TLS configuration early
         self.config
             .server
@@ -316,6 +336,9 @@ impl App {
             info!("Prometheus metrics disabled");
             None
         };
+        if let Some(monitor) = &self.disk_monitor {
+            monitor.publish();
+        }
 
         // Create application state (consumes self.storage)
         let mut state = AppState::with_max_upload_size(
@@ -371,12 +394,13 @@ impl App {
 
         // Bootstrap cluster services if in cluster mode
         let mut cluster_state = if self.config.cluster.is_cluster() {
-            let cs = cluster_bootstrap::bootstrap_cluster(
+            let cs = cluster_bootstrap::bootstrap_cluster_with_placement(
                 &self.config.cluster,
                 state.storage.clone(),
                 Some(state.iam_storage.directory()),
                 &self.config.storage.data_path,
                 &self.cluster_limits,
+                &self.ec_placement,
             )
             .await
             .context("Failed to bootstrap cluster services")?;
@@ -543,13 +567,19 @@ impl App {
         let router = create_router(state);
 
         // Run server with or without TLS
-        let result = if let Some(rustls_config) = tls_config {
-            info!("Listening on https://{}", addr);
-            run_https_server(addr, router, rustls_config).await
-        } else {
-            info!("Listening on http://{}", addr);
-            run_http_server(addr, router).await
+        let serving = async {
+            if let Some(rustls_config) = tls_config {
+                info!("Listening on https://{}", addr);
+                run_https_server(addr, router, rustls_config).await
+            } else {
+                info!("Listening on http://{}", addr);
+                run_http_server(addr, router).await
+            }
         };
+        let result = crate::disk_monitor::supervise(self.disk_monitor.as_ref(), serving).await;
+        if let Some(monitor) = &mut self.disk_monitor {
+            monitor.stop().await;
+        }
 
         // Run cluster graceful shutdown if in cluster mode
         if self.config.cluster.is_cluster() {

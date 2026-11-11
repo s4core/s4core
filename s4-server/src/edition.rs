@@ -114,6 +114,53 @@ pub fn build_cluster_services(_limits: &ClusterLimits) -> ClusterServices {
 // Enterprise-only helpers (compiled out in CE builds)
 // ---------------------------------------------------------------------------
 
+/// EC placement parsed once before startup, without exposing EE types to CE.
+#[derive(Debug, Clone, Default)]
+pub struct EcPlacementSettings {
+    #[cfg(feature = "enterprise")]
+    placement: Option<s4_ee::ec_placement::EcPlacementConfig>,
+}
+
+impl EcPlacementSettings {
+    /// Parse only for an active EC pool. Replicated and single nodes ignore EC settings.
+    pub fn load(active: bool) -> anyhow::Result<Self> {
+        if !active {
+            return Ok(Self::default());
+        }
+        #[cfg(feature = "enterprise")]
+        {
+            Ok(Self {
+                placement: Some(s4_ee::ec_placement::EcPlacementConfig::from_env()?),
+            })
+        }
+        #[cfg(not(feature = "enterprise"))]
+        {
+            // CE has no EC placement parser or runtime. Keep its existing
+            // edition check in cluster bootstrap, without changing the engine
+            // initialization/preflight contract or copying EE defaults here.
+            Ok(Self::default())
+        }
+    }
+
+    /// Used-space bound to compare with the node's effective disk reserve.
+    pub fn full_threshold(&self) -> Option<f64> {
+        #[cfg(feature = "enterprise")]
+        {
+            self.placement.map(|settings| settings.full_threshold)
+        }
+        #[cfg(not(feature = "enterprise"))]
+        {
+            None
+        }
+    }
+
+    /// The same parsed configuration used by the EC runtime.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn placement(&self) -> Option<s4_ee::ec_placement::EcPlacementConfig> {
+        self.placement
+    }
+}
+
 #[cfg(feature = "enterprise")]
 fn resolve_enterprise_edition() -> ResolvedEdition {
     match s4_ee::load_license() {
@@ -190,6 +237,19 @@ fn build_enterprise_services(limits: &ClusterLimits) -> ClusterServices {
     let _ = limits;
     info!("Enterprise services initialized (implementations pending Phase 9/10)");
     ClusterServices::community()
+}
+
+/// Classify physical keys through the edition boundary; request metadata cannot spend the reserve.
+pub fn storage_write_classifier(
+) -> std::sync::Arc<dyn s4_core::storage::write_admission::DataWriteClassifier> {
+    #[cfg(feature = "enterprise")]
+    {
+        std::sync::Arc::new(s4_ee::disk_admission::EcWriteClassifier)
+    }
+    #[cfg(not(feature = "enterprise"))]
+    {
+        std::sync::Arc::new(s4_core::storage::write_admission::NamespaceWriteClassifier)
+    }
 }
 
 // ---------------------------------------------------------------------------

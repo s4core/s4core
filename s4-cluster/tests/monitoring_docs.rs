@@ -777,6 +777,11 @@ fn each_check_of_the_documentation_fails_on_a_damaged_page() {
             format!("{reference}\nWatch `s4_hints_pending{{reason=\"full\"}}`.\n"),
             "s4_hints_pending has no label reason",
         ),
+        (
+            "a disk state the monitor never publishes",
+            format!("{reference}\nWatch `s4_node_disk_state{{state=\"disk_full\"}}`.\n"),
+            "state never takes the value \"disk_full\"",
+        ),
     ];
     for (damage, damaged, expected) in cases {
         assert_ne!(damaged, reference, "{damage}: the damage changed nothing");
@@ -843,5 +848,25 @@ fn a_query_is_read_into_its_selectors_and_grouping() {
     assert_eq!(
         names,
         ["s4_node_disk_used_bytes", "s4_node_disk_total_bytes"]
+    );
+
+    // Unknown samples have timestamp 0, so their age must not look like a
+    // successful measurement from the Unix epoch. Check the filtered query too.
+    let names: Vec<&str> = check_query(
+        "(time() - s4_node_disk_sample_timestamp_seconds{instance=~\"$instance\"}) \
+         and (s4_node_disk_sample_timestamp_seconds{instance=~\"$instance\"} > 0)",
+        true,
+        &mut problems,
+    )
+    .iter()
+    .map(|entry| entry.name)
+    .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(
+        names,
+        [
+            "s4_node_disk_sample_timestamp_seconds",
+            "s4_node_disk_sample_timestamp_seconds"
+        ]
     );
 }

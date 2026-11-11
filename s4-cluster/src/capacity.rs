@@ -24,9 +24,10 @@
 //! taken, so free space as the operating system reports it is the honest answer
 //! to "can this node still accept shards".
 //!
-//! Every failure here is reported as zeros — the value that means "unknown" to
-//! every reader. A node that cannot measure its disk must not look full, and it
-//! must not stop the cluster from placing data.
+//! Production reads the shared DiskGuard snapshot: an error preserves its last
+//! successful capacity and original sample time. Before the first success the
+//! compatibility representation is zeros (unknown), never a falsely full disk.
+//! The direct filesystem provider remains available for older callers.
 
 use std::path::{Path, PathBuf};
 
@@ -37,83 +38,87 @@ use crate::identity::NodeCapacity;
 /// A port rather than a direct call, so a test can hand the loop fixed numbers
 /// and the production node can hand it the filesystem.
 pub trait NodeCapacityProvider: Send + Sync + 'static {
-    /// Measure the node's storage right now.
+    /// Read the node's capacity (a saved sample in production).
     ///
     /// Called on the gossip metadata tick, so it must be cheap and must not
     /// block for long. Returning [`NodeCapacity::default`] is the way to say
     /// "could not measure".
     fn measure(&self) -> NodeCapacity;
+
+    /// Saved source time when supplied by a monitor. Legacy providers that
+    /// measure synchronously get a time only if their result is known.
+    fn sample(&self) -> NodeCapacitySample {
+        let capacity = self.measure();
+        let measured_at = (capacity.total_bytes > 0).then(std::time::Instant::now);
+        NodeCapacitySample {
+            capacity,
+            measured_at,
+        }
+    }
 }
 
-/// Capacity of the filesystem holding a directory.
+/// A capacity sample with the source's actual monotonic measurement time.
+#[derive(Debug, Clone)]
+pub struct NodeCapacitySample {
+    /// Existing gossip capacity payload (no protocol change).
+    pub capacity: NodeCapacity,
+    /// Unknown until a physical measurement has succeeded.
+    pub measured_at: Option<std::time::Instant>,
+}
+
+/// Compatibility adapter for callers outside application-managed monitoring.
 #[derive(Debug, Clone)]
 pub struct FilesystemCapacity {
-    path: PathBuf,
+    inner: s4_core::storage::capacity::FilesystemCapacity,
 }
-
 impl FilesystemCapacity {
-    /// Measure the filesystem that holds `path` — normally the data directory.
+    /// Filesystem containing the directory.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            inner: s4_core::storage::capacity::FilesystemCapacity::new(path),
+        }
     }
-
-    /// Path whose filesystem is measured.
+    /// Directory being measured.
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 }
-
 impl NodeCapacityProvider for FilesystemCapacity {
     fn measure(&self) -> NodeCapacity {
-        measure_filesystem(&self.path).unwrap_or_default()
+        use s4_core::storage::capacity::CapacitySource;
+        self.inner.measure().map(as_node_capacity).unwrap_or_default()
+    }
+}
+fn as_node_capacity(capacity: s4_core::storage::capacity::DiskCapacity) -> NodeCapacity {
+    NodeCapacity {
+        total_bytes: capacity.total_bytes,
+        used_bytes: capacity.total_bytes - capacity.available_bytes,
+        volume_count: 0,
+        object_count: 0,
     }
 }
 
-/// Total and free bytes of the filesystem holding `path`.
-///
-/// `None` when the platform cannot be asked or the call fails. Callers turn that
-/// into zeros, which every reader treats as "unknown".
-#[cfg(unix)]
-fn measure_filesystem(path: &Path) -> Option<NodeCapacity> {
-    let stats = match rustix::fs::statvfs(path) {
-        Ok(stats) => stats,
-        Err(error) => {
-            tracing::debug!(
-                path = %path.display(),
-                error = %error,
-                "could not measure the data directory filesystem; reporting unknown capacity"
-            );
-            return None;
-        }
-    };
-
-    // `f_frsize` is the fragment size, which is what the block counts are
-    // expressed in. `f_bsize` is the preferred I/O size and is the wrong
-    // multiplier, even though the two usually match.
-    let block_size = stats.f_frsize;
-    let total_bytes = stats.f_blocks.checked_mul(block_size)?;
-
-    // `f_bavail`, not `f_bfree`: the kernel reserves part of the free space for
-    // root, and S4 does not run as root. Reporting the reserved blocks as free
-    // would promise room that a write would be refused.
-    let available_bytes = stats.f_bavail.checked_mul(block_size)?;
-
-    Some(NodeCapacity {
-        total_bytes,
-        used_bytes: total_bytes.saturating_sub(available_bytes),
-        // Left at zero deliberately: these count what S4 stores, which is a
-        // question for the storage engine rather than for the filesystem.
-        volume_count: 0,
-        object_count: 0,
-    })
+/// Reads the guard's saved sample; never runs statvfs or restamps an old sample.
+pub struct DiskGuardCapacity {
+    guard: std::sync::Arc<s4_core::storage::disk_guard::DiskGuard>,
 }
-
-#[cfg(not(unix))]
-fn measure_filesystem(_path: &Path) -> Option<NodeCapacity> {
-    // No portable way to ask, and guessing would be worse than admitting it:
-    // capacity-aware placement degrades to an even spread, which is exactly
-    // what it does everywhere else that capacity is unknown.
-    None
+impl DiskGuardCapacity {
+    /// Use the same guard as storage and HTTP health.
+    pub fn new(guard: std::sync::Arc<s4_core::storage::disk_guard::DiskGuard>) -> Self {
+        Self { guard }
+    }
+}
+impl NodeCapacityProvider for DiskGuardCapacity {
+    fn measure(&self) -> NodeCapacity {
+        self.sample().capacity
+    }
+    fn sample(&self) -> NodeCapacitySample {
+        let snapshot = self.guard.snapshot();
+        NodeCapacitySample {
+            capacity: snapshot.capacity.map(as_node_capacity).unwrap_or_default(),
+            measured_at: snapshot.measured_at,
+        }
+    }
 }
 
 #[cfg(test)]

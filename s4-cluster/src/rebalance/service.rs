@@ -844,13 +844,19 @@ impl Inner {
                             KeyMoved::InStep
                         }
                     }
+                    Err(ClusterError::NoRoom(why)) => KeyMoved::NoRoom(why),
                     Err(more) => KeyMoved::Failed {
                         reason: "ambiguous",
                         why: format!("{why}; {more}"),
                     },
                 }
             }
-            Settled::Failed(why) => KeyMoved::Failed {
+            Settled::DeferredNoRoom(why) => {
+                metrics::counter!("s4_disk_work_deferred_total", "path" => "rebalance")
+                    .increment(1);
+                KeyMoved::NoRoom(why)
+            }
+            Settled::DeferredIndexPoisoned(why) | Settled::Failed(why) => KeyMoved::Failed {
                 reason: if why.contains(crate::replica::CHECKSUM_MISMATCH) {
                     "checksum"
                 } else {
@@ -869,14 +875,16 @@ impl Inner {
         bucket: &str,
         key: &str,
         new_owners: &[NodeId],
-    ) -> Result<usize, String> {
-        let versions = self.source.key_versions(bucket, key).await.map_err(|e| e.to_string())?;
+    ) -> Result<usize, ClusterError> {
+        let versions = self.source.key_versions(bucket, key).await?;
         let Some(newest) = crate::repair::reconcile::newest_confirmed(
             &versions.answers,
             &versions.confirming_replicas,
             versions.confirming,
         ) else {
-            return Err("no version is held by as many old owners as a confirmed write".into());
+            return Err(ClusterError::Unavailable(
+                "no version is held by as many old owners as a confirmed write".into(),
+            ));
         };
         reconciler
             .bring_confirmed(KeyRef { bucket, key }, &versions, newest, new_owners)
@@ -932,6 +940,7 @@ impl Inner {
                 placement_generation,
             };
             match self.rpc_client.send_restore_namespace_entry(*node, request).await {
+                Ok(response) if response.no_room => return KeyMoved::NoRoom(response.error),
                 Ok(response) if response.success => restored |= response.restored,
                 Ok(response) => {
                     return KeyMoved::Failed {
@@ -983,6 +992,7 @@ impl Inner {
                 KeyMoved::Moved { bytes }
             }
             UploadHandedOver::Gone => KeyMoved::Skipped,
+            UploadHandedOver::NoRoom(why) => KeyMoved::NoRoom(why),
             UploadHandedOver::Failed(why) => KeyMoved::Failed {
                 reason: "unavailable",
                 why,

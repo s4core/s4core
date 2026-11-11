@@ -348,6 +348,8 @@ fn is_behind(holds: ReplicaHolds, newest: NewestVersion) -> bool {
 /// What became of bringing one replica to a key's newest version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
+    /// The replica is reachable but its physical allocation must wait.
+    NoRoom(String),
     /// The target is at the key's current state now, or already was.
     Delivered,
     /// The key has left replication — erasure coded, or placed elsewhere.
@@ -364,6 +366,10 @@ pub(crate) enum Outcome {
 /// What became of settling one key across its replicas.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Settled {
+    /// Space is temporarily unavailable; no frontier or success is confirmed.
+    DeferredNoRoom(String),
+    /// The receiver must restart before it can accept mutations.
+    DeferredIndexPoisoned(String),
     /// Every replica that answered is at the key's newest version: it was
     /// brought there, or already was.
     InStep,
@@ -581,12 +587,14 @@ impl Reconciler {
             }
         };
         match self.bring(self.local_node_id, key, newest, hlc).await {
+            Ok(Outcome::NoRoom(why)) => Settled::DeferredNoRoom(why),
             Ok(Outcome::Delivered) => Settled::InStep,
             Ok(Outcome::Ambiguous(why)) => Settled::Ambiguous(why),
             Ok(Outcome::Rejected(why) | Outcome::Later(why)) => Settled::Failed(why),
             Ok(Outcome::Superseded) => {
                 Settled::Failed("control-state learner copy was superseded".into())
             }
+            Err(ClusterError::IndexPoisoned(why)) => Settled::DeferredIndexPoisoned(why),
             Err(error) => Settled::Failed(error.to_string()),
         }
     }
@@ -671,6 +679,8 @@ impl Reconciler {
         // Every replica holding the newest version can hand its copy over:
         // one whose copy is refused as damaged is followed by the next.
         let newest_rank = newest.rank();
+        let mut poisoned = None;
+        let mut no_room = None;
         let holders: Vec<NodeId> = versions
             .answers
             .iter()
@@ -688,6 +698,9 @@ impl Reconciler {
                 continue;
             }
             match self.bring_from(*target, key, newest, missed, &holders).await {
+                Ok(Outcome::NoRoom(why)) => {
+                    no_room.get_or_insert(why);
+                }
                 Ok(Outcome::Delivered) => {
                     if writes {
                         brought += 1;
@@ -702,6 +715,9 @@ impl Reconciler {
                 Ok(Outcome::Rejected(why) | Outcome::Later(why)) => {
                     failed.get_or_insert(format!("replica {target}: {why}"));
                 }
+                Err(ClusterError::IndexPoisoned(why)) => {
+                    poisoned.get_or_insert(why);
+                }
                 Err(e) => {
                     failed.get_or_insert(format!("replica {target}: {e}"));
                 }
@@ -710,6 +726,12 @@ impl Reconciler {
         let settled = match (failed, ambiguous) {
             (Some(why), _) => Settled::Failed(why),
             (None, Some(why)) => Settled::Ambiguous(why),
+            (None, None) if no_room.is_some() => {
+                Settled::DeferredNoRoom(no_room.unwrap_or_default())
+            }
+            (None, None) if poisoned.is_some() => {
+                Settled::DeferredIndexPoisoned(poisoned.unwrap_or_default())
+            }
             (None, None) if superseded => Settled::NotOurs,
             (None, None) => Settled::InStep,
         };
@@ -735,7 +757,7 @@ impl Reconciler {
         versions: &KeyVersions,
         newest: VersionRank,
         targets: &[NodeId],
-    ) -> Result<usize, String> {
+    ) -> Result<usize, ClusterError> {
         let holds_of = |node: NodeId| {
             versions
                 .answers
@@ -758,12 +780,11 @@ impl Reconciler {
             }
             let outcome = match newest.kind {
                 VersionKind::ErasureCoded => {
-                    return Err("the confirmed version is an erasure-coded entry".into())
+                    return Err(ClusterError::Unavailable(
+                        "the confirmed version is an erasure-coded entry".into(),
+                    ))
                 }
-                VersionKind::Tombstone => self
-                    .deliver_tombstone(*target, key, hlc)
-                    .await
-                    .map_err(|e| format!("replica {target}: {e}"))?,
+                VersionKind::Tombstone => self.deliver_tombstone(*target, key, hlc).await?,
                 VersionKind::Live => {
                     let mut outcome =
                         Outcome::Later("no replica could hand the confirmed version over".into());
@@ -783,11 +804,8 @@ impl Reconciler {
                             ));
                             continue;
                         }
-                        outcome = self
-                            .write_copy(*target, key, copy)
-                            .await
-                            .map_err(|e| format!("replica {target}: {e}"))?;
-                        if matches!(outcome, Outcome::Delivered) {
+                        outcome = self.write_copy(*target, key, copy).await?;
+                        if matches!(outcome, Outcome::Delivered | Outcome::NoRoom(_)) {
                             break;
                         }
                     }
@@ -797,8 +815,11 @@ impl Reconciler {
             match outcome {
                 Outcome::Delivered => brought += 1,
                 Outcome::Superseded => {}
+                Outcome::NoRoom(why) => return Err(ClusterError::NoRoom(why)),
                 Outcome::Rejected(why) | Outcome::Later(why) | Outcome::Ambiguous(why) => {
-                    return Err(format!("replica {target}: {why}"))
+                    return Err(ClusterError::Unavailable(format!(
+                        "replica {target}: {why}"
+                    )))
                 }
             }
         }
@@ -1018,7 +1039,9 @@ impl Reconciler {
                 meter.checksum_refusals.fetch_add(1, Ordering::Relaxed);
             }
         }
-        Ok(if response.success {
+        Ok(if response.no_room {
+            Outcome::NoRoom(response.error)
+        } else if response.success {
             Outcome::Delivered
         } else if response.epoch_mismatch {
             other_epoch()
@@ -1154,9 +1177,17 @@ impl Reconciler {
         target: NodeId,
         request: proto::WriteBlobRequest,
     ) -> Result<proto::WriteBlobResponse, ClusterError> {
-        match self.local_of(target) {
+        let result = match self.local_of(target) {
             Some(local) => self.call(local.write.handle_write(&request)).await,
             None => self.call(self.rpc_client.send_write(target, request)).await,
+        };
+        match result {
+            Err(ClusterError::NoRoom(reason)) => Ok(proto::WriteBlobResponse {
+                no_room: true,
+                error: reason,
+                ..Default::default()
+            }),
+            other => other,
         }
     }
 
@@ -1165,9 +1196,17 @@ impl Reconciler {
         target: NodeId,
         request: proto::DeleteBlobRequest,
     ) -> Result<proto::DeleteBlobResponse, ClusterError> {
-        match self.local_of(target) {
+        let result = match self.local_of(target) {
             Some(local) => self.call(local.write.handle_delete(&request)).await,
             None => self.call(self.rpc_client.send_delete(target, request)).await,
+        };
+        match result {
+            Err(ClusterError::NoRoom(reason)) => Ok(proto::DeleteBlobResponse {
+                no_room: true,
+                error: reason,
+                ..Default::default()
+            }),
+            other => other,
         }
     }
 
@@ -1192,7 +1231,9 @@ fn other_epoch() -> Outcome {
 }
 
 fn delete_outcome(response: &proto::DeleteBlobResponse) -> Outcome {
-    if response.success {
+    if response.no_room {
+        Outcome::NoRoom(response.error.clone())
+    } else if response.success {
         Outcome::Delivered
     } else if response.epoch_mismatch {
         other_epoch()

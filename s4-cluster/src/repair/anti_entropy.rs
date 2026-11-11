@@ -174,6 +174,10 @@ impl AntiEntropyMetrics {
             }
             KeyRepairOutcome::Failed => &self.repairs_failed,
             KeyRepairOutcome::Ambiguous => &self.repairs_ambiguous,
+            KeyRepairOutcome::NoRoom => {
+                record_anti_entropy_key(outcome);
+                return;
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
         record_anti_entropy_key(outcome);
@@ -660,6 +664,8 @@ pub struct RoundReport {
     pub failed: u64,
     /// Divergent keys whose newest copy may have missed a delete.
     pub ambiguous: u64,
+    /// Keys deferred because a reachable replica lacks physical space.
+    pub deferred_no_room: u64,
 }
 
 /// How a round ended.
@@ -802,6 +808,7 @@ impl AntiEntropyRounds {
             repaired: 0,
             failed: 0,
             ambiguous: 0,
+            deferred_no_room: 0,
         };
         report.outcome = self.round_with(&mut report).await;
         if let (RoundEnd::Complete, Some(peer)) = (&report.outcome, report.peer) {
@@ -988,6 +995,20 @@ impl AntiEntropyRounds {
                     debug!(bucket, key, %why, "anti-entropy could not settle a key this round");
                     first_failure.get_or_insert(format!("{full_key}: {why}"));
                     KeyRepairOutcome::Failed
+                }
+                Settled::DeferredNoRoom(why) => {
+                    report.deferred_no_room += 1;
+                    metrics::counter!("s4_disk_work_deferred_total", "path" => "anti_entropy")
+                        .increment(1);
+                    first_failure.get_or_insert(format!("{full_key} waits for disk space: {why}"));
+                    KeyRepairOutcome::NoRoom
+                }
+                Settled::DeferredIndexPoisoned(why) => {
+                    metrics::counter!("s4_disk_work_deferred_total", "path" => "anti_entropy")
+                        .increment(1);
+                    first_failure
+                        .get_or_insert(format!("{full_key} waits for index recovery: {why}"));
+                    continue;
                 }
                 Settled::NotOurs => continue,
             };
@@ -1993,6 +2014,48 @@ mod tests {
 
     async fn cut_of(service: &AntiEntropyService, peer: u128) -> Option<HlcTimestamp> {
         service.repair_frontier().read().await.peer_cut(&NodeId(peer))
+    }
+
+    #[tokio::test]
+    async fn disk_admission_round_is_incomplete_without_failure_or_frontier_until_receiver_recovers(
+    ) {
+        let (guard, source) = crate::coordinator::test_pool::controlled_disk().await;
+        let pool = TestPool::start_with_guards(29140, [None, Some(guard.clone()), None]).await;
+        for node in [1, 3] {
+            pool.put(node, "deferred-round", b"confirmed", at(10)).await;
+        }
+        let service = Arc::new(AntiEntropyService::new());
+        let metrics = crate::test_metrics::TestMetrics::install();
+        let report = rounds_counted(&pool, config(1000), service.clone()).round().await;
+        assert!(
+            matches!(report.outcome, RoundEnd::Incomplete(_)),
+            "{report:?}"
+        );
+        assert!(report.deferred_no_room > 0);
+        assert_eq!(report.failed, 0);
+        assert_eq!(cut_of(&service, 2).await, None);
+        assert!(pool
+            .storage(2)
+            .head_object(crate::coordinator::test_pool::BUCKET, "deferred-round")
+            .await
+            .is_err());
+        assert_eq!(
+            metrics.value("s4_disk_work_deferred_total", &[("path", "anti_entropy")]),
+            Some(1.0)
+        );
+        source.0.store(12 * 1024 * 1024, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let report = rounds_counted(&pool, config(1000), service.clone()).round().await;
+        assert_eq!(report.outcome, RoundEnd::Complete);
+        assert!(cut_of(&service, 2).await.is_some());
+        assert_eq!(
+            pool.storage(2)
+                .get_object(crate::coordinator::test_pool::BUCKET, "deferred-round")
+                .await
+                .unwrap()
+                .0,
+            b"confirmed"
+        );
     }
 
     /// A complete round sets the peer's cut to the moment it started less the

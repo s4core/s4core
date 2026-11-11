@@ -270,14 +270,19 @@ pub async fn put_object(
         } else {
             // Standalone mode: local storage with versioning and retention
             match storage
-                .put_object_with_retention(
+                .put_object_with_lock_options(
                     &bucket,
                     &key,
                     &body,
                     content_type,
                     &metadata,
                     versioning_status,
-                    default_retention,
+                    s4_core::storage::bitcask::ObjectLockOptions {
+                        default_retention,
+                        legal_hold: lock_legal_hold,
+                        retention_mode: lock_mode,
+                        retain_until_timestamp: lock_retain_until,
+                    },
                 )
                 .await
             {
@@ -289,11 +294,7 @@ pub async fn put_object(
                 }),
                 Err(e) => {
                     error!("Failed to store object: {:?}", e);
-                    Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Failed to store object: {}", e),
-                    )
-                        .into_response())
+                    Err(super::storage_error_to_response(&e))
                 }
             }
         };
@@ -330,31 +331,6 @@ pub async fn put_object(
         "Object stored: bucket={}, key={}, etag={}, version_id={:?}",
         bucket, key, etag, version_id
     );
-
-    // Apply per-object lock headers if provided (standalone mode only)
-    if version_id.is_some() || state.write_coordinator.is_none() {
-        let needs_lock_update =
-            lock_legal_hold.is_some() || lock_mode.is_some() || lock_retain_until.is_some();
-
-        if needs_lock_update {
-            let storage = state.storage.read().await;
-            let vid = version_id.as_deref().unwrap_or("null");
-            if let Ok(mut record) = storage.head_object_version(&bucket, &key, vid).await {
-                if let Some(hold) = lock_legal_hold {
-                    record.legal_hold = hold;
-                }
-                if let Some(mode) = lock_mode {
-                    record.retention_mode = Some(mode);
-                }
-                if let Some(retain_until) = lock_retain_until {
-                    record.retain_until_timestamp = Some(retain_until);
-                }
-                if let Err(e) = storage.update_object_metadata(&bucket, &key, vid, record).await {
-                    error!("Failed to apply object lock headers: {:?}", e);
-                }
-            }
-        }
-    }
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
@@ -577,11 +553,7 @@ pub async fn copy_object(
         }
         Err(e) => {
             error!("Failed to copy object: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to copy object: {}", e),
-            )
-                .into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -1427,11 +1399,7 @@ pub async fn delete_object(
         }
         Err(e) => {
             error!("Failed to delete object: {:?}", e);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to delete object: {}", e),
-            )
-                .into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -1844,7 +1812,7 @@ pub async fn put_object_tagging(
     let version_id = record.version_id.clone().unwrap_or_default();
     if let Err(e) = storage.update_object_metadata(&bucket, &key, &version_id, record).await {
         error!("Failed to update object tags: {:?}", e);
-        return S3Error::InternalError("Failed to update tags".to_string()).into_response();
+        return super::storage_error_to_response(&e);
     }
 
     Response::builder().status(StatusCode::OK).body(Body::empty()).unwrap()
@@ -1897,7 +1865,7 @@ pub async fn delete_object_tagging(
     let version_id = record.version_id.clone().unwrap_or_default();
     if let Err(e) = storage.update_object_metadata(&bucket, &key, &version_id, record).await {
         error!("Failed to delete object tags: {:?}", e);
-        return S3Error::InternalError("Failed to delete tags".to_string()).into_response();
+        return super::storage_error_to_response(&e);
     }
 
     StatusCode::NO_CONTENT.into_response()
@@ -2196,7 +2164,7 @@ pub async fn post_object(
         }
         Err(e) => {
             error!("POST Object failed: {:?}", e);
-            S3Error::InternalError("Failed to store object".to_string()).into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }

@@ -136,11 +136,44 @@ pub async fn node_health(
         ),
     };
 
-    Ok(Json(json!({
+    let mut health = json!({
         "node": node,
         "uptime_secs": uptime_secs,
         "cluster_mode": cluster_mode,
-    })))
+    });
+    if let Some(guard) = &state.disk_guard {
+        let snapshot = guard.snapshot();
+        // A poisoned index outranks the physical state; the numbers stay
+        // those of the last sample, and membership stays alive.
+        let poisoned = state.index_write_state.is_poisoned();
+        let disk_state = if poisoned {
+            json!("poisoned")
+        } else {
+            json!(snapshot.state)
+        };
+        health["status"] = json!(if poisoned
+            || snapshot.state == s4_core::storage::disk_guard::DiskSpaceState::Full
+        {
+            "degraded"
+        } else {
+            "healthy"
+        });
+        health["disk"] = json!({
+            "state": disk_state,
+            "index_poisoned": poisoned,
+            "physical_state": snapshot.state,
+            "measured": snapshot.capacity.is_some(),
+            "stale": snapshot.stale(),
+            "total_bytes": snapshot.capacity.map(|c| c.total_bytes),
+            "available_bytes": snapshot.capacity.map(|c| c.available_bytes),
+            "warn_ratio": snapshot.config.warn_ratio(),
+            "reserve_bytes": snapshot.reserve_bytes,
+            "reserve_enabled": snapshot.config.reserve_enabled(),
+            "sample_age_ms": snapshot.sample_age.map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+            "last_attempt_succeeded": snapshot.last_attempt_succeeded,
+        });
+    }
+    Ok(Json(health))
 }
 
 /// What `/node/drain` answers in cluster mode.

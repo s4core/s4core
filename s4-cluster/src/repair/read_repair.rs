@@ -63,6 +63,43 @@ pub struct RepairTask {
     pub repair: Repair,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum RepairError {
+    #[error("waiting for disk space: {0}")]
+    NoRoom(String),
+    #[error("{0}")]
+    IndexPoisoned(String),
+    #[error("{0}")]
+    Failed(String),
+}
+impl From<String> for RepairError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+impl From<&str> for RepairError {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.into())
+    }
+}
+impl From<crate::ClusterError> for RepairError {
+    fn from(error: crate::ClusterError) -> Self {
+        match error {
+            crate::ClusterError::NoRoom(reason) => Self::NoRoom(reason),
+            crate::ClusterError::IndexPoisoned(reason) => Self::IndexPoisoned(reason),
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+impl std::ops::Deref for RepairError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            Self::NoRoom(reason) | Self::IndexPoisoned(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
 /// What a stale replica gets.
 #[derive(Debug)]
 pub enum Repair {
@@ -119,6 +156,7 @@ pub struct ReadRepairService {
     repairs_initiated: Arc<AtomicU64>,
     repairs_completed: Arc<AtomicU64>,
     repairs_failed: Arc<AtomicU64>,
+    deferred_hints: Arc<std::sync::RwLock<Option<Arc<crate::hints::HintedHandoffManager>>>>,
 }
 
 impl ReadRepairService {
@@ -178,6 +216,8 @@ impl ReadRepairService {
         let completed = Arc::new(AtomicU64::new(0));
         let failed = Arc::new(AtomicU64::new(0));
 
+        let deferred_hints = Arc::new(std::sync::RwLock::new(None));
+        let worker_hints = deferred_hints.clone();
         let worker_completed = completed.clone();
         let worker_failed = failed.clone();
 
@@ -186,6 +226,7 @@ impl ReadRepairService {
             rpc_client,
             worker_completed,
             worker_failed,
+            worker_hints,
             local,
         ));
 
@@ -194,7 +235,15 @@ impl ReadRepairService {
             repairs_initiated: Arc::new(AtomicU64::new(0)),
             repairs_completed: completed,
             repairs_failed: failed,
+            deferred_hints,
         }
+    }
+
+    /// Defer NoRoom through durable hinted handoff, which re-reads the
+    /// current version instead of replaying a stale repair task.
+    pub fn with_hinted_handoff(self, hints: Arc<crate::hints::HintedHandoffManager>) -> Self {
+        *self.deferred_hints.write().unwrap_or_else(|e| e.into_inner()) = Some(hints);
+        self
     }
 
     /// Submit a repair task. Returns immediately without blocking.
@@ -230,6 +279,7 @@ impl ReadRepairService {
         rpc_client: Arc<NodeClient>,
         completed: Arc<AtomicU64>,
         failed: Arc<AtomicU64>,
+        deferred_hints: Arc<std::sync::RwLock<Option<Arc<crate::hints::HintedHandoffManager>>>>,
         local: Option<LocalTarget>,
     ) {
         while let Some(task) = rx.recv().await {
@@ -237,6 +287,18 @@ impl ReadRepairService {
             let bucket = task.bucket.clone();
             let key = task.key.clone();
 
+            let hint = match &task.repair {
+                Repair::Delete { stale }
+                    if rpc_client
+                        .protocol_version(target)
+                        .is_some_and(|version| version < TOMBSTONE_MIN_PROTOCOL_VERSION)
+                        && local.as_ref().is_none_or(|replica| replica.node != target) =>
+                {
+                    crate::hints::HintEntry::purge(&bucket, &key, task.hlc, *stale)
+                }
+                Repair::Delete { .. } => crate::hints::HintEntry::deleted(&bucket, &key, task.hlc),
+                _ => crate::hints::HintEntry::written(&bucket, &key, task.hlc),
+            };
             match Self::repair(&rpc_client, local.as_ref(), task).await {
                 Ok(()) => {
                     completed.fetch_add(1, Ordering::Relaxed);
@@ -247,6 +309,21 @@ impl ReadRepairService {
                         key = %key,
                         "read repair completed"
                     );
+                }
+                Err(error @ (RepairError::NoRoom(_) | RepairError::IndexPoisoned(_))) => {
+                    if matches!(error, RepairError::NoRoom(_)) {
+                        metrics::counter!("s4_read_repairs_total", "outcome" => "no_room")
+                            .increment(1);
+                    }
+                    let reason = error.to_string();
+                    metrics::counter!("s4_disk_work_deferred_total", "path" => "read_repair")
+                        .increment(1);
+                    if let Some(hints) =
+                        deferred_hints.read().unwrap_or_else(|e| e.into_inner()).clone()
+                    {
+                        hints.store_in_background(target, hint);
+                    }
+                    debug!(%target, %bucket, %key, %reason, "read repair waits for disk space");
                 }
                 Err(reason) => {
                     failed.fetch_add(1, Ordering::Relaxed);
@@ -270,7 +347,7 @@ impl ReadRepairService {
         rpc_client: &NodeClient,
         local: Option<&LocalTarget>,
         task: RepairTask,
-    ) -> Result<(), String> {
+    ) -> Result<(), RepairError> {
         let target = task.target_node;
         let coordinator_id = Vec::new();
         let operation_id = uuid::Uuid::new_v4().as_u128().to_be_bytes().to_vec();
@@ -325,9 +402,10 @@ impl ReadRepairService {
                 } else {
                     rpc_client.send_write(target, request).await
                 } {
+                    Ok(resp) if resp.no_room => Err(RepairError::NoRoom(resp.error)),
                     Ok(resp) if resp.success => Ok(()),
-                    Ok(resp) => Err(format!("write rejected: {}", resp.error)),
-                    Err(e) => Err(e.to_string()),
+                    Ok(resp) => Err(format!("write rejected: {}", resp.error).into()),
+                    Err(e) => Err(e.into()),
                 }
             }
             Repair::Delete { stale } => {
@@ -358,9 +436,10 @@ impl ReadRepairService {
                 } else {
                     rpc_client.send_delete(target, request).await
                 } {
+                    Ok(resp) if resp.no_room => Err(RepairError::NoRoom(resp.error)),
                     Ok(resp) if resp.success => Ok(()),
-                    Ok(resp) => Err(format!("delete rejected: {}", resp.error)),
-                    Err(e) => Err(e.to_string()),
+                    Ok(resp) => Err(format!("delete rejected: {}", resp.error).into()),
+                    Err(e) => Err(e.into()),
                 }
             }
         }
@@ -404,7 +483,7 @@ async fn apply_local_fetch(
     handler: &crate::replica::ReplicaWriteHandler,
     header: proto::WriteBlobHeader,
     body: Box<dyn AsyncRead + Unpin + Send>,
-) -> Result<(), String> {
+) -> Result<(), RepairError> {
     // Like the existing RPC receiver, a local target assembles the body before
     // ReplicaWriteHandler applies atomic LWW and preserves the repair's ETag.
     // StorageEngine::put_object_streaming does not provide those guarantees;
@@ -416,7 +495,8 @@ async fn apply_local_fetch(
             "a fetch repair of {} bytes is above the {} bytes a repair assembles in memory",
             header.total_size,
             crate::coordinator::read::READ_REPAIR_FETCH_MAX_BYTES
-        ));
+        )
+        .into());
     }
     let mut data = Vec::new();
     body.take(header.total_size.saturating_add(1))
@@ -447,11 +527,13 @@ async fn apply_local_fetch(
             iam_lease: None,
         })
         .await
-        .map_err(|error| error.to_string())?;
-    if response.success {
+        .map_err(RepairError::from)?;
+    if response.no_room {
+        Err(RepairError::NoRoom(response.error))
+    } else if response.success {
         Ok(())
     } else {
-        Err(format!("local repair rejected: {}", response.error))
+        Err(format!("local repair rejected: {}", response.error).into())
     }
 }
 
@@ -551,31 +633,36 @@ async fn stream_fetch(
     target: NodeId,
     header: proto::WriteBlobHeader,
     body: Box<dyn AsyncRead + Unpin + Send>,
-) -> Result<(), String> {
+) -> Result<(), RepairError> {
     let (tx, rx) = mpsc::channel(2);
     // Both futures belong to this transfer: rejection or an outer deadline drops
     // the producer and its source immediately, without a detached background task.
-    tokio::try_join!(produce_fetch(tx, header, body), async {
-        let response = rpc_client
-            .send_write_stream(target, tokio_stream::wrappers::ReceiverStream::new(rx))
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.success {
-            Ok(())
-        } else {
-            Err(format!("streamed repair rejected: {}", response.error))
+    tokio::try_join!(
+        async { produce_fetch(tx, header, body).await.map_err(RepairError::from) },
+        async {
+            let response = rpc_client
+                .send_write_stream(target, tokio_stream::wrappers::ReceiverStream::new(rx))
+                .await
+                .map_err(|error| error.to_string())?;
+            if response.no_room {
+                Err(RepairError::NoRoom(response.error))
+            } else if response.success {
+                Ok(())
+            } else {
+                Err(format!("streamed repair rejected: {}", response.error).into())
+            }
         }
-    })?;
+    )?;
     Ok(())
 }
 
-async fn bounded_fetch(
+async fn bounded_fetch<E: From<String>>(
     timeout: std::time::Duration,
-    fetch: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
+    fetch: impl std::future::Future<Output = Result<(), E>>,
+) -> Result<(), E> {
     tokio::time::timeout(timeout, fetch)
         .await
-        .map_err(|_| "repair fetch exceeded its request deadline".to_string())?
+        .map_err(|_| E::from("repair fetch exceeded its request deadline".to_string()))?
 }
 
 /// How a tombstone reaches a target at `protocol` that holds a stale copy at

@@ -465,7 +465,15 @@ impl DistributedListCoordinator {
                     backoff = (backoff * 2).min(Duration::from_millis(50));
                 }
                 Ok(result) => return result,
-                Err(_) => return Err(ClusterError::ReadTimeout(self.timeouts.scatter_timeout)),
+                Err(_) => {
+                    // A retry crossing the deadline must retain the same
+                    // quorum evidence as the deadline check above. Otherwise
+                    // scheduling alone changes a known sparse quorum into a
+                    // generic timeout. With no completed attempt it is still
+                    // a timeout, and no attempt extends the LIST deadline.
+                    return Err(last_quorum_error
+                        .unwrap_or(ClusterError::ReadTimeout(self.timeouts.scatter_timeout)));
+                }
             }
         }
     }
@@ -1360,13 +1368,17 @@ mod tests {
         pool.put(3, "b-legacy-copy", b"deleted elsewhere", at(10)).await;
         let coordinator = pool.list_coordinator().with_min_fetch(1);
         for prefix in ["", "b-"] {
-            assert!(matches!(
-                coordinator.list(BUCKET, prefix, 100, None).await,
-                Err(ClusterError::QuorumNotMet {
-                    needed: 2,
-                    achieved: 1
-                })
-            ));
+            let result = coordinator.list(BUCKET, prefix, 100, None).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ClusterError::QuorumNotMet {
+                        needed: 2,
+                        achieved: 1
+                    })
+                ),
+                "prefix={prefix:?}, result={result:?}"
+            );
         }
         // An explicitly incomplete administrative report may still show it.
         let report = coordinator.list_answered(BUCKET, "", 10, None).await.unwrap();

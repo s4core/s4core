@@ -575,9 +575,8 @@ fn admin_cluster_error(error: s4_cluster::ClusterError) -> AdminError {
         s4_cluster::ClusterError::QuorumNotMet { .. }
         | s4_cluster::ClusterError::WriteTimeout(_)
         | s4_cluster::ClusterError::ReadTimeout(_)
-        | s4_cluster::ClusterError::EpochMismatch { .. } => {
-            AdminError::Unavailable(error.to_string())
-        }
+        | s4_cluster::ClusterError::EpochMismatch { .. }
+        | s4_cluster::ClusterError::IndexPoisoned(_) => AdminError::Unavailable(error.to_string()),
         other => AdminError::Storage(other.to_string()),
     }
 }
@@ -824,17 +823,30 @@ pub async fn run_compaction(
         storage.volume_writer().clone(),
         config,
     )
-    .with_journal(storage.journal_handle());
+    .with_journal(storage.journal_handle())
+    .with_disk_guard(storage.disk_guard().cloned());
 
-    let stats = compactor
-        .run()
-        .await
-        .map_err(|e| AdminError::Storage(format!("Compaction failed: {}", e)))?;
+    let stats = compactor.run().await.map_err(|e| {
+        if e.is_index_poisoned() {
+            AdminError::from_storage(e)
+        } else {
+            AdminError::Storage(format!("Compaction failed: {}", e))
+        }
+    })?;
+    // One refusal per volume skipped for room, and one WARN for the run.
+    metrics::counter!("s4_disk_write_refused_total", "path" => "compaction")
+        .increment(stats.volumes_skipped_no_room);
+    if let Some(summary) = stats.no_room_summary() {
+        tracing::warn!("{summary}");
+    }
 
     Ok(Json(json!({
         "volumes_scanned": stats.volumes_scanned,
         "volumes_compacted": stats.volumes_compacted,
         "volumes_skipped": stats.volumes_skipped,
+        "volumes_skipped_no_room": stats.volumes_skipped_no_room,
+        "volumes_deferred_unmeasured": stats.volumes_deferred_unmeasured,
+        "complete": stats.complete,
         "live_blobs": stats.total_live_blobs,
         "dead_blobs": stats.total_dead_blobs,
         "bytes_reclaimed": stats.total_bytes_reclaimed,
@@ -1003,6 +1015,17 @@ impl AdminError {
             BucketChangeError::Cluster(e) => admin_cluster_error(e),
             BucketChangeError::Unavailable(message) => AdminError::Unavailable(message),
             BucketChangeError::Storage(message) => AdminError::Storage(message),
+            BucketChangeError::Local(error) => AdminError::from_storage(error),
+        }
+    }
+
+    /// The admin answer for a storage failure: a poisoned index is `503`
+    /// with `Retry-After`, like too few replicas; anything else is a fault.
+    pub fn from_storage(error: s4_core::StorageError) -> Self {
+        if error.is_index_poisoned() {
+            AdminError::Unavailable(s4_core::StorageError::IndexPoisoned.to_string())
+        } else {
+            AdminError::Storage(error.to_string())
         }
     }
 }
@@ -1107,6 +1130,9 @@ impl From<IamError> for AdminError {
             IamError::AdoptionReportChanged => AdminError::IamAdoptionReportChanged,
             IamError::AdoptionIncomplete(reason) => AdminError::IamAdoptionIncomplete(reason),
             IamError::Unavailable(message) => AdminError::Unavailable(message),
+            IamError::Storage(error) if error.is_index_poisoned() => {
+                AdminError::from_storage(error)
+            }
             IamError::Busy { retry_after_secs } => AdminError::IamBusy(retry_after_secs),
             error @ IamError::NotServing(_) => AdminError::IamNotServing(error.to_string()),
             // What is left is a server-side fault: hashing, token generation,
@@ -1124,7 +1150,7 @@ impl IntoResponse for AdminError {
         if let AdminError::IamBusy(_) | AdminError::IamNotServing(_) = self {
             // A change waiting its turn, or a node catching up, is no fault.
             tracing::info!("Admin API request refused ({}): {}", code, message);
-        } else if status.is_server_error() {
+        } else if status == StatusCode::INTERNAL_SERVER_ERROR {
             error!("Admin API fault ({}): {}", code, message);
         }
 
@@ -1140,7 +1166,7 @@ impl IntoResponse for AdminError {
                 axum::http::HeaderValue::from(retry_after_secs),
             );
         }
-        if let AdminError::IamNotServing(_) = self {
+        if let AdminError::IamNotServing(_) | AdminError::Unavailable(_) = self {
             response.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from(1u64),

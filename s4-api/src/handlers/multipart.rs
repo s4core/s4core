@@ -35,7 +35,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
 use tokio::io::AsyncReadExt;
-use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, info};
 use uuid::Uuid;
 
@@ -132,11 +131,7 @@ pub async fn create_multipart_upload(
             .await
         {
             error!("Failed to create multipart session: {:?}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to initiate multipart upload",
-            )
-                .into_response();
+            return super::storage_error_to_response(&e);
         }
     }
 
@@ -204,9 +199,10 @@ pub async fn upload_part(
     // Verify multipart upload session exists in standalone mode.
     // In cluster mode the coordinator checks the replica set; the HTTP node
     // that received this request is not a source of truth for multipart state.
-    if state.write_coordinator.is_none() && storage.get_multipart_session(&upload_id).await.is_err()
-    {
-        return S3Error::NoSuchUpload.into_response();
+    if state.write_coordinator.is_none() {
+        if let Err(error) = storage.get_multipart_session(&upload_id).await {
+            return super::storage_error_to_response(&error);
+        }
     }
 
     // Cluster mode: each part is a quorum write to the replica set.
@@ -311,51 +307,53 @@ pub async fn upload_part(
 
     // Check for server-side copy (x-amz-copy-source header)
     if let Some(copy_source) = headers.get("x-amz-copy-source") {
-        return upload_part_copy(&storage, &upload_id, part_number, copy_source, &headers).await;
+        return upload_part_copy(
+            &storage,
+            &upload_id,
+            part_number,
+            copy_source,
+            &headers,
+            state.max_upload_size as u64,
+        )
+        .await;
     }
 
     // Check for AWS chunked encoding (needs full body to decode)
     if is_aws_chunked(&headers) {
-        return upload_part_chunked(&storage, &upload_id, part_number, &headers, body).await;
+        return upload_part_chunked(
+            &storage,
+            &upload_id,
+            part_number,
+            &headers,
+            body,
+            state.max_upload_size as u64,
+        )
+        .await;
     }
 
-    // Normal upload: stream body directly into volume storage
-    let content_length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    // If Content-Length is missing/zero, buffer the body to determine size.
-    // (S3 spec requires Content-Length, but some clients omit it.)
-    let (reader, actual_length): (Box<dyn tokio::io::AsyncRead + Unpin + Send>, u64) =
-        if content_length > 0 {
-            let body_stream = body.into_data_stream().map(|item: Result<Bytes, _>| {
-                item.map_err(|e| std::io::Error::other(e.to_string()))
-            });
-            (Box::new(StreamReader::new(body_stream)), content_length)
-        } else {
-            // Buffer to learn the size
-            match collect_body(body).await {
-                Ok(bytes) => {
-                    let len = bytes.len() as u64;
-                    (Box::new(std::io::Cursor::new(bytes.to_vec())), len)
-                }
-                Err(e) => {
-                    error!("Failed to read part body: {:?}", e);
-                    return S3Error::InternalError("Failed to read request body".to_string())
-                        .into_response();
-                }
+    // None is an unknown stream; Some(0) is a genuinely empty part. Neither
+    // needs a whole-body allocation to discover its length.
+    let content_length = match headers.get(header::CONTENT_LENGTH) {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|value| value.parse::<u64>().ok()) {
+            Some(length) => Some(length),
+            None => {
+                return S3Error::InvalidRequest("Invalid Content-Length".into()).into_response()
             }
-        };
-
-    info!(
-        "UploadPart: bucket={}, key={}, uploadId={}, partNumber={}, content_length={} (streaming)",
-        bucket, key, upload_id, part_number, actual_length
-    );
-
+        },
+    };
+    let stream = body
+        .into_data_stream()
+        .map(|item: Result<Bytes, _>| item.map_err(|error| io::Error::other(error.to_string())));
+    let reader = Box::new(StreamReader::new(stream));
     let result = storage
-        .upload_part_streaming(&upload_id, part_number, reader, actual_length)
+        .upload_part_streaming_optional(
+            &upload_id,
+            part_number,
+            reader,
+            content_length,
+            state.max_upload_size as u64,
+        )
         .await;
 
     match result {
@@ -372,7 +370,7 @@ pub async fn upload_part(
         }
         Err(e) => {
             error!("Failed to store part: {:?}", e);
-            S3Error::InternalError("Failed to store part".to_string()).into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -490,6 +488,7 @@ async fn upload_part_copy(
     part_number: u32,
     copy_source: &axum::http::HeaderValue,
     headers: &HeaderMap,
+    max_length: u64,
 ) -> Response {
     let (src_bucket, src_key) = match parse_copy_source(copy_source) {
         Ok(source) => source,
@@ -531,7 +530,13 @@ async fn upload_part_copy(
     let reader = src_stream.body;
 
     match storage
-        .upload_part_streaming(upload_id, part_number, reader, content_length)
+        .upload_part_streaming_optional(
+            upload_id,
+            part_number,
+            reader,
+            Some(content_length),
+            max_length,
+        )
         .await
     {
         Ok(native_result) => {
@@ -543,7 +548,7 @@ async fn upload_part_copy(
         }
         Err(e) => {
             error!("Failed to store copied part: {:?}", e);
-            S3Error::InternalError("Failed to store part".to_string()).into_response()
+            super::storage_error_to_response(&e)
         }
     }
 }
@@ -625,6 +630,7 @@ async fn upload_part_chunked(
     part_number: u32,
     headers: &HeaderMap,
     body: Body,
+    max_length: u64,
 ) -> Response {
     let content_length = match required_decoded_content_length(headers) {
         Ok(len) => len,
@@ -644,7 +650,13 @@ async fn upload_part_chunked(
         Box::new(StreamReader::new(decoded_stream));
 
     match storage
-        .upload_part_streaming(upload_id, part_number, reader, content_length)
+        .upload_part_streaming_optional(
+            upload_id,
+            part_number,
+            reader,
+            Some(content_length),
+            max_length,
+        )
         .await
     {
         Ok(native_result) => {
@@ -666,27 +678,9 @@ async fn upload_part_chunked(
         }
         Err(e) => {
             error!("Failed to store chunked part: {:?}", e);
-            S3Error::InternalError("Failed to store part".to_string()).into_response()
+            super::storage_error_to_response(&e)
         }
     }
-}
-
-/// Collects a Body into a contiguous Bytes buffer.
-async fn collect_body(body: Body) -> Result<Bytes, String> {
-    use tokio_stream::StreamExt;
-    let mut chunks = Vec::new();
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let data = chunk.map_err(|e| e.to_string())?;
-        chunks.push(data);
-    }
-    // Concatenate all chunks
-    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
-    let mut result = Vec::with_capacity(total_len);
-    for chunk in chunks {
-        result.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(result))
 }
 
 struct ClusterObjectDigest {
@@ -739,9 +733,9 @@ async fn hash_cluster_object_stream(
 /// This is O(num_parts), NOT O(total_bytes). No part data is re-read or
 /// re-written. Builds a CompositeManifest and publishes it atomically.
 ///
-/// Uses AWS S3-compatible streaming response: sends 200 OK immediately with
-/// keep-alive whitespace, then sends final XML. This pattern is required by
-/// the S3 spec even though our completion is fast (milliseconds).
+/// Local native completion finishes before response headers, so a refused
+/// allocation is a real HTTP 507. The runtime-owned completion task survives
+/// cancellation of the HTTP future and restores Open after pre-publication errors.
 pub async fn complete_multipart_upload(
     State(state): State<AppState>,
     Path((bucket, key)): Path<(String, String)>,
@@ -890,234 +884,72 @@ pub async fn complete_multipart_upload(
         };
     }
 
-    // Get upload session from durable storage
-    let session = match storage.mark_session_completing(&upload_id).await {
-        Ok(s) => s,
-        Err(_) => {
-            return S3Error::NoSuchUpload.into_response();
-        }
+    let session = match storage.get_multipart_session(&upload_id).await {
+        Ok(session) => session,
+        Err(error) => return super::storage_error_to_response(&error),
     };
-
-    let content_type = session.content_type.clone();
-    let metadata = session.metadata.clone();
-
-    // Get all uploaded parts from durable storage (metadata only — no data reads)
     let all_parts = match storage.list_multipart_parts(&upload_id) {
         Ok(parts) => parts,
-        Err(e) => {
-            error!("CompleteMultipartUpload: failed to list parts: {:?}", e);
-            let _ = storage.revert_session_to_open(&upload_id).await;
-            return S3Error::InternalError("Failed to list parts".to_string()).into_response();
-        }
+        Err(error) => return super::storage_error_to_response(&error),
     };
-
-    // Validate manifest against uploaded parts and check part sizes.
-    // On any validation failure, revert session to Open so abort/retry works.
-    let selected_parts = match validate_manifest_parts(&manifest_parts, &all_parts) {
+    let selected = match validate_manifest_parts(&manifest_parts, &all_parts) {
         Ok(parts) => parts,
-        Err(e) => {
-            let _ = storage.revert_session_to_open(&upload_id).await;
-            return e.into_response();
-        }
+        Err(error) => return error.into_response(),
     };
-
-    let total_size: u64 = selected_parts.iter().map(|p| p.size).sum();
-    info!(
-        "CompleteMultipartUpload: bucket={}, key={}, uploadId={}, parts={}, total_size={}",
-        bucket,
-        key,
-        upload_id,
-        selected_parts.len(),
-        total_size
-    );
-
-    // Compute S3 multipart ETag from part MD5 hashes (no data reads needed)
-    let s3_etag = compute_native_multipart_etag(&selected_parts);
-
-    // --- STREAMING RESPONSE PHASE ---
-    // Send 200 OK immediately (S3 spec), complete in background
-
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
-
-    let upload_id_clone = upload_id.clone();
-    let bucket_clone = bucket.clone();
-    let key_clone = key.clone();
-    let s3_etag_clone = s3_etag.clone();
-
-    // Drop storage lock before spawning — will re-acquire in the task
+    let etag = compute_native_multipart_etag(&selected);
     drop(storage);
-
-    let storage_arc = state.storage.clone();
-    let write_coordinator = state.write_coordinator.clone();
-
-    // The completion is still the client's request, answered as it goes: its
-    // quorum operations count as the client's, not as the node's own work.
-    tokio::spawn(s4_cluster::on_behalf_of_client(async move {
-        // Keep-alive: send whitespace periodically (safety mechanism —
-        // native complete is fast but we keep this for S3 spec compliance)
-        let keepalive_tx = tx.clone();
-        let keepalive_handle = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                if keepalive_tx
-                    .send(Ok::<Bytes, std::io::Error>(Bytes::from_static(b" ")))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-
-        // Native metadata-only completion — O(num_parts)
-        let storage = storage_arc.read().await;
-        let result = storage
-            .complete_multipart_native(
-                &bucket_clone,
-                &key_clone,
-                &upload_id_clone,
-                &selected_parts,
-                &s3_etag_clone,
-                &content_type,
-                &metadata,
-            )
-            .await;
-
-        // Cluster mode: replicate the completed object to REMOTE replicas only.
-        // The local node already has the correct composite manifest from
-        // complete_multipart_native(). We read back the assembled data and
-        // send it to remote replicas via replicate_to_remotes (skips local
-        // put_object to preserve the composite manifest).
-        let cluster_result = if result.is_ok() {
-            if let Some(ref write_coord) = write_coordinator {
-                match storage.get_object(&bucket_clone, &key_clone).await {
-                    Ok((data, _record)) => {
-                        drop(storage); // Release lock before coordinator call
-                        match write_coord
-                            .replicate_to_remotes(
-                                &bucket_clone,
-                                &key_clone,
-                                &data,
-                                &content_type,
-                                &metadata,
-                            )
-                            .await
-                        {
-                            Ok(qr) => {
-                                info!(
-                                    "Multipart remote replication: bucket={}, key={}, acked={}/{}",
-                                    bucket_clone, key_clone, qr.replicas_acked, qr.replicas_total
-                                );
-                                // Stamp the same HLC on the local node's IndexRecord
-                                // so that digest-based reads see consistent HLC across
-                                // all replicas (prevents spurious read-repair cycles).
-                                let storage = storage_arc.read().await;
-                                if let Ok(mut record) =
-                                    storage.head_object(&bucket_clone, &key_clone).await
-                                {
-                                    record.hlc_timestamp = qr.hlc.wall_time;
-                                    record.hlc_logical = qr.hlc.logical;
-                                    record.origin_node_id = qr.hlc.node_id;
-                                    let _ = storage
-                                        .update_object_metadata(
-                                            &bucket_clone,
-                                            &key_clone,
-                                            "",
-                                            record,
-                                        )
-                                        .await;
-                                }
-                                Ok(())
-                            }
-                            Err(e) => {
-                                error!("Multipart remote replication failed: {:?}", e);
-                                Err(format!("remote replication failed: {e:?}"))
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        drop(storage);
-                        error!("Failed to read back completed multipart object: {:?}", e);
-                        Err(format!("failed to read back completed object: {e:?}"))
-                    }
-                }
-            } else {
-                drop(storage);
-                Ok(())
-            }
-        } else {
-            drop(storage);
-            Ok(())
-        };
-
-        keepalive_handle.abort();
-
-        match result {
-            Ok(_) if cluster_result.is_ok() => {
-                info!(
-                    "Multipart upload completed (native): bucket={}, key={}, etag={}, size={}, parts={}",
-                    bucket_clone, key_clone, s3_etag_clone, total_size, selected_parts.len()
-                );
-
-                let xml = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
-  <Location>http://localhost:9000/{}/{}</Location>
-  <Bucket>{}</Bucket>
-  <Key>{}</Key>
-  <ETag>"{}"</ETag>
-</CompleteMultipartUploadResult>"#,
-                    escape_xml(&bucket_clone),
-                    escape_xml(&key_clone),
-                    escape_xml(&bucket_clone),
-                    escape_xml(&key_clone),
-                    s3_etag_clone
-                );
-
-                let _ = tx.send(Ok(Bytes::from(xml))).await;
-            }
-            Ok(_) => {
-                // Local completion OK but cluster replication failed
-                let err_msg = cluster_result.unwrap_err();
-                error!(
-                    "Multipart upload completed locally but cluster replication failed: {}",
-                    err_msg
-                );
-                let error_xml = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<Error>
-  <Code>InternalError</Code>
-  <Message>Failed to complete multipart upload: {}</Message>
-  <RequestId>0</RequestId>
-</Error>"#,
-                    escape_xml(&err_msg)
-                );
-                let _ = tx.send(Ok(Bytes::from(error_xml))).await;
-            }
-            Err(e) => {
-                error!("Failed to complete multipart upload: {:?}", e);
-                let error_xml = format!(
-                    r#"<?xml version="1.0" encoding="UTF-8"?>
-<Error>
-  <Code>InternalError</Code>
-  <Message>Failed to complete multipart upload: {}</Message>
-  <RequestId>0</RequestId>
-</Error>"#,
-                    escape_xml(&format!("{:?}", e))
-                );
-                let _ = tx.send(Ok(Bytes::from(error_xml))).await;
-            }
+    // Dropping the JoinHandle on client disconnect does not abort this task.
+    // Its upload lock and physical permits stay owned until commit/rollback.
+    let completion = tokio::spawn({
+        let storage = state.storage.clone();
+        let bucket = bucket.clone();
+        let key = key.clone();
+        let upload_id = upload_id.clone();
+        let etag = etag.clone();
+        async move {
+            let storage = storage.read().await;
+            storage
+                .complete_multipart_single(
+                    &bucket,
+                    &key,
+                    &upload_id,
+                    &selected,
+                    &etag,
+                    &session.content_type,
+                    &session.metadata,
+                )
+                .await
         }
-    }));
-
-    let stream = ReceiverStream::new(rx);
-    let body = Body::from_stream(stream);
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/xml")
-        .body(body)
-        .unwrap()
+    });
+    match completion.await {
+        Ok(Ok(record)) => {
+            let xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+<Location>http://localhost:9000/{}/{}</Location><Bucket>{}</Bucket><Key>{}</Key><ETag>"{}"</ETag>
+</CompleteMultipartUploadResult>"#,
+                escape_xml(&bucket),
+                escape_xml(&key),
+                escape_xml(&bucket),
+                escape_xml(&key),
+                escape_xml(&record.etag)
+            );
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/xml")],
+                xml,
+            )
+                .into_response()
+        }
+        Ok(Err(error)) => {
+            error!(?error, "Native multipart completion failed");
+            super::storage_error_to_response(&error)
+        }
+        Err(error) => {
+            error!(?error, "Native multipart completion task failed");
+            S3Error::InternalError("Multipart completion task failed".into()).into_response()
+        }
+    }
 }
 
 /// Aborts a multipart upload.
@@ -1175,17 +1007,17 @@ pub async fn abort_multipart_upload(
             // Session exists and is Open — proceed with abort
             if let Err(e) = storage.abort_multipart_native(&upload_id).await {
                 error!("Failed to abort multipart upload: {:?}", e);
-                return S3Error::InternalError("Failed to abort multipart upload".to_string())
-                    .into_response();
+                return super::storage_error_to_response(&e);
             }
         }
-        Err(_) => {
+        Err(s4_core::StorageError::MultipartUploadNotFound { .. }) => {
             // Session doesn't exist — S3 abort is idempotent, return 204
             debug!(
                 "AbortMultipartUpload: upload {} not found, returning 204 (idempotent)",
                 upload_id
             );
         }
+        Err(error) => return super::storage_error_to_response(&error),
     }
 
     info!("Multipart upload aborted: uploadId={}", upload_id);

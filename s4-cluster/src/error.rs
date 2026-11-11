@@ -19,6 +19,14 @@ use thiserror::Error;
 /// Errors that can occur in the cluster subsystem.
 #[derive(Error, Debug)]
 pub enum ClusterError {
+    /// This replica has insufficient physical space; it remains reachable.
+    #[error("replica has no room: {0}")]
+    NoRoom(String),
+    /// This node's metadata index refuses every write until it restarts.
+    /// Not a lack of room (never `507`), a fencing, data loss or a lost
+    /// connection: the write is retried elsewhere or later, a hint waits.
+    #[error("{0}")]
+    IndexPoisoned(String),
     /// I/O error (file operations, network).
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -175,4 +183,25 @@ pub enum ClusterError {
     /// Local storage engine error during replica write.
     #[error("storage error: {0}")]
     Storage(String),
+}
+
+impl ClusterError {
+    /// Whether a node refused because its metadata index is poisoned.
+    pub fn is_index_poisoned(&self) -> bool {
+        matches!(self, Self::IndexPoisoned(_))
+    }
+
+    /// Preserve admission refusals across the storage/cluster boundary.
+    pub fn from_storage(error: s4_core::StorageError) -> Self {
+        if error.is_index_poisoned() {
+            return Self::IndexPoisoned(s4_core::StorageError::IndexPoisoned.to_string());
+        }
+        match error {
+            error @ s4_core::StorageError::InsufficientSpace { .. } => {
+                metrics::counter!("s4_disk_write_refused_total", "path" => "replica").increment(1);
+                Self::NoRoom(error.to_string())
+            }
+            other => Self::Storage(other.to_string()),
+        }
+    }
 }

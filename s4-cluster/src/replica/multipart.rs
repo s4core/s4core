@@ -188,6 +188,7 @@ impl ReplicaMultipartHandler {
         if self.idempotency.is_duplicate(operation_id, |_key| false) {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate multipart create, skipping");
             return Ok(proto::CreateMultipartUploadReplicaResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 epoch_mismatch: false,
@@ -203,10 +204,11 @@ impl ReplicaMultipartHandler {
                 &request.metadata,
             )
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
         self.idempotency.record(operation_id);
 
         Ok(proto::CreateMultipartUploadReplicaResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             epoch_mismatch: false,
@@ -249,6 +251,7 @@ impl ReplicaMultipartHandler {
         if self.idempotency.is_duplicate(operation_id, |_key| false) {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate multipart part, skipping");
             return Ok(proto::UploadMultipartPartReplicaResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 etag: String::new(),
@@ -257,8 +260,12 @@ impl ReplicaMultipartHandler {
             });
         }
 
-        if self.storage.get_multipart_session(&header.upload_id).await.is_err() {
+        if let Err(error) = self.storage.get_multipart_session(&header.upload_id).await {
+            if !matches!(error, s4_core::StorageError::MultipartUploadNotFound { .. }) {
+                return Err(ClusterError::from_storage(error));
+            }
             return Ok(proto::UploadMultipartPartReplicaResponse {
+                no_room: false,
                 success: false,
                 error: "NoSuchUpload".to_string(),
                 etag: String::new(),
@@ -309,7 +316,7 @@ impl ReplicaMultipartHandler {
                 header.total_size,
             )
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
 
         match pump.await {
             Ok(Ok(())) => {}
@@ -327,6 +334,7 @@ impl ReplicaMultipartHandler {
             bincode::serialize(&part).map_err(|e| ClusterError::Codec(e.to_string()))?;
 
         Ok(proto::UploadMultipartPartReplicaResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             etag: part.etag_md5_hex,
@@ -346,7 +354,7 @@ impl ReplicaMultipartHandler {
 
         let session = match self.storage.get_multipart_session(&request.upload_id).await {
             Ok(session) => session,
-            Err(_) => {
+            Err(s4_core::StorageError::MultipartUploadNotFound { .. }) => {
                 return Ok(proto::InspectMultipartUploadReplicaResponse {
                     success: false,
                     error: "NoSuchUpload".to_string(),
@@ -356,6 +364,7 @@ impl ReplicaMultipartHandler {
                     key_hlc: None,
                 });
             }
+            Err(error) => return Err(ClusterError::from_storage(error)),
         };
 
         if session.bucket != request.bucket || session.key != request.key {
@@ -375,14 +384,14 @@ impl ReplicaMultipartHandler {
             .storage
             .current_key_version(&request.bucket, &request.key)
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?
+            .map_err(ClusterError::from_storage)?
             .record()
             .map(|record| crate::hlc::HlcTimestamp::of_record(record).to_proto());
         let parts = self
             .storage
             .list_multipart_parts(&request.upload_id)
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
         let part_records = parts
             .iter()
             .map(|p| bincode::serialize(p).map_err(|e| ClusterError::Codec(e.to_string())))
@@ -419,6 +428,7 @@ impl ReplicaMultipartHandler {
         if self.idempotency.is_duplicate(operation_id, |_key| false) {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate multipart complete, skipping");
             return Ok(proto::CompleteMultipartUploadReplicaResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 index_record: Vec::new(),
@@ -437,24 +447,13 @@ impl ReplicaMultipartHandler {
             self.validate_selected_parts(&request.upload_id, &selected_parts).await
         {
             return Ok(proto::CompleteMultipartUploadReplicaResponse {
+                no_room: false,
                 success: false,
                 error: format!("InvalidPart: {message}"),
                 index_record: Vec::new(),
                 epoch_mismatch: false,
             });
         }
-
-        let session = match self.storage.mark_session_completing(&request.upload_id).await {
-            Ok(session) => session,
-            Err(_) => {
-                return Ok(proto::CompleteMultipartUploadReplicaResponse {
-                    success: false,
-                    error: "NoSuchUpload".to_string(),
-                    index_record: Vec::new(),
-                    epoch_mismatch: false,
-                });
-            }
-        };
 
         let mut metadata = request.metadata.clone();
         if let Some(hlc_proto) = &request.hlc {
@@ -481,8 +480,7 @@ impl ReplicaMultipartHandler {
         let record = match result {
             Ok(record) => record,
             Err(e) => {
-                let _ = self.storage.revert_session_to_open(&session.upload_id).await;
-                return Err(ClusterError::Storage(e.to_string()));
+                return Err(ClusterError::from_storage(e));
             }
         };
 
@@ -491,6 +489,7 @@ impl ReplicaMultipartHandler {
             bincode::serialize(&record).map_err(|e| ClusterError::Codec(e.to_string()))?;
 
         Ok(proto::CompleteMultipartUploadReplicaResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             index_record,
@@ -519,15 +518,22 @@ impl ReplicaMultipartHandler {
         if self.idempotency.is_duplicate(operation_id, |_key| false) {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate multipart abort, skipping");
             return Ok(proto::AbortMultipartUploadReplicaResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 epoch_mismatch: false,
             });
         }
 
-        if let Ok(session) = self.storage.get_multipart_session(&request.upload_id).await {
+        let session = match self.storage.get_multipart_session(&request.upload_id).await {
+            Ok(session) => Some(session),
+            Err(s4_core::StorageError::MultipartUploadNotFound { .. }) => None,
+            Err(error) => return Err(ClusterError::from_storage(error)),
+        };
+        if let Some(session) = session {
             if session.state == s4_core::types::composite::MultipartUploadState::Completing {
                 return Ok(proto::AbortMultipartUploadReplicaResponse {
+                    no_room: false,
                     success: false,
                     error: "Cannot abort upload while CompleteMultipartUpload is in progress"
                         .to_string(),
@@ -537,11 +543,12 @@ impl ReplicaMultipartHandler {
             self.storage
                 .abort_multipart_native(&request.upload_id)
                 .await
-                .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                .map_err(ClusterError::from_storage)?;
         }
 
         self.idempotency.record(operation_id);
         Ok(proto::AbortMultipartUploadReplicaResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             epoch_mismatch: false,
@@ -558,6 +565,7 @@ impl ReplicaMultipartHandler {
                 request_epoch, "epoch mismatch on multipart create"
             );
             return Some(proto::CreateMultipartUploadReplicaResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -579,6 +587,7 @@ impl ReplicaMultipartHandler {
                 request_epoch, "epoch mismatch on multipart part"
             );
             return Some(proto::UploadMultipartPartReplicaResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -626,6 +635,7 @@ impl ReplicaMultipartHandler {
                 request_epoch, "epoch mismatch on multipart complete"
             );
             return Some(proto::CompleteMultipartUploadReplicaResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -648,6 +658,7 @@ impl ReplicaMultipartHandler {
                 request_epoch, "epoch mismatch on multipart abort"
             );
             return Some(proto::AbortMultipartUploadReplicaResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",

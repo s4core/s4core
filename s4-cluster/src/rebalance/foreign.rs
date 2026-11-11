@@ -182,11 +182,15 @@ enum KeyTaken {
     /// This node owns it, or holds nothing of it.
     Own,
     /// Handed over; removed here when `removed`.
-    Handed { brought: bool, removed: bool },
+    Handed {
+        brought: bool,
+        removed: bool,
+    },
     /// Kept: the owners do not confirm this copy.
     Kept,
     /// Not settled now.
     Failed(String),
+    NoRoom(String),
 }
 
 /// Everything a pass needs.
@@ -427,6 +431,13 @@ impl ForeignCopies {
                 progress.foreign += 1;
                 progress.kept += 1;
             }
+            KeyTaken::NoRoom(why) => {
+                metrics::counter!("s4_disk_work_deferred_total", "path" => "rebalance")
+                    .increment(1);
+                progress.foreign += 1;
+                debug!(%key, %why, "foreign handover waits for disk space");
+                progress.failed(key, why);
+            }
             KeyTaken::Failed(why) => {
                 progress.foreign += 1;
                 debug!(%key, %why, "a foreign copy could not be settled now");
@@ -596,7 +607,8 @@ impl ForeignCopies {
                 _ => KeyTaken::Kept,
             },
             Settled::NotOurs => KeyTaken::Kept,
-            Settled::Failed(why) => KeyTaken::Failed(why),
+            Settled::DeferredNoRoom(why) => KeyTaken::NoRoom(why),
+            Settled::DeferredIndexPoisoned(why) | Settled::Failed(why) => KeyTaken::Failed(why),
         }
     }
 
@@ -635,7 +647,8 @@ impl ForeignCopies {
                 brought: brought + brought_before > 0,
                 removed: false,
             },
-            Err(why) => KeyTaken::Failed(why),
+            Err(ClusterError::NoRoom(why)) => KeyTaken::NoRoom(why),
+            Err(why) => KeyTaken::Failed(why.to_string()),
         }
     }
 
@@ -728,6 +741,7 @@ impl ForeignCopies {
                 placement_generation: generation,
             };
             match self.parts.rpc_client.send_restore_namespace_entry(*node, request).await {
+                Ok(response) if response.no_room => return KeyTaken::NoRoom(response.error),
                 Ok(response) if response.success => brought |= response.restored,
                 Ok(response) => {
                     return KeyTaken::Failed(format!("replica {node}: {}", response.error))
@@ -776,6 +790,7 @@ impl ForeignCopies {
                 let removed = self.parts.mode == ForeignMode::CleanUp
                     && match multipart.abort_local(upload_id).await {
                         Ok(()) => true,
+                        Err(ClusterError::NoRoom(why)) => return KeyTaken::NoRoom(why),
                         Err(e) => return KeyTaken::Failed(e.to_string()),
                     };
                 KeyTaken::Handed {
@@ -784,6 +799,7 @@ impl ForeignCopies {
                 }
             }
             UploadHandedOver::Gone => KeyTaken::Own,
+            UploadHandedOver::NoRoom(why) => KeyTaken::NoRoom(why),
             UploadHandedOver::Failed(why) | UploadHandedOver::Damaged(why) => KeyTaken::Failed(why),
         }
     }

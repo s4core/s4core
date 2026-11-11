@@ -65,6 +65,56 @@ pub use object_lock::{
 };
 pub use select::{bucket_sql_query, select_object_content};
 
+/// Classify typed storage failures without treating configuration, poisoned
+/// indexes, decoding, checksum or ordinary I/O errors as a full disk.
+pub(crate) fn storage_error_to_s3(error: &s4_core::StorageError) -> crate::s3::errors::S3Error {
+    use crate::s3::errors::S3Error;
+    use s4_core::StorageError;
+    // A poisoned index outranks a lack of room, also behind a failed rollback:
+    // the client retries elsewhere or later, freeing space alone will not do.
+    if error.is_index_poisoned() {
+        return S3Error::ServiceUnavailable(StorageError::IndexPoisoned.to_string());
+    }
+    match error {
+        StorageError::InsufficientSpace { .. } => S3Error::InsufficientStorage,
+        StorageError::WriteRollbackFailed { cause, .. }
+            if matches!(**cause, StorageError::InsufficientSpace { .. }) =>
+        {
+            S3Error::InsufficientStorage
+        }
+        // A location compaction moved meanwhile: the retry reads the new one.
+        StorageError::VolumeRetired { .. } => S3Error::ServiceUnavailable(error.to_string()),
+        StorageError::MultipartUploadNotFound { .. } => S3Error::NoSuchUpload,
+        StorageError::ObjectNotFound { .. } => S3Error::NoSuchKey,
+        StorageError::VersionNotFound { .. } => S3Error::NoSuchVersion,
+        StorageError::InvalidData(message) => S3Error::InvalidRequest(message.clone()),
+        StorageError::Io(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            S3Error::InvalidRequest(error.to_string())
+        }
+        StorageError::Io(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            S3Error::EntityTooLarge
+        }
+        StorageError::InvalidOperation { operation, reason } if operation == "UploadPart" => {
+            S3Error::InvalidRequest(reason.clone())
+        }
+        _ => S3Error::InternalError("Storage operation failed".into()),
+    }
+}
+
+/// Count a final failed client mutation exactly once (per key for DeleteObjects).
+/// Background lifecycle does not pass through this HTTP boundary.
+pub(crate) fn record_storage_refusal(error: &s4_core::StorageError) {
+    if matches!(error, s4_core::StorageError::InsufficientSpace { .. }) {
+        metrics::counter!("s4_disk_write_refused_total","path"=>"client").increment(1);
+    }
+}
+
+pub(crate) fn storage_error_to_response(error: &s4_core::StorageError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    record_storage_refusal(error);
+    storage_error_to_s3(error).into_response()
+}
+
 /// The user metadata a request carries: its `x-amz-meta-*` headers, keyed
 /// without the prefix and in lower case.
 ///
@@ -334,13 +384,19 @@ pub(crate) fn cluster_error_to_response(
         | s4_cluster::ClusterError::WriteTimeout(_)
         | s4_cluster::ClusterError::ReadTimeout(_) => axum::response::Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(axum::http::header::RETRY_AFTER, "1")
             .body(Body::from(format!("{}", err)))
             .unwrap(),
         s4_cluster::ClusterError::EpochMismatch { .. } => axum::response::Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(axum::http::header::RETRY_AFTER, "1")
             .body(Body::from("Cluster topology is changing, retry"))
             .unwrap(),
+        s4_cluster::ClusterError::IndexPoisoned(message) => {
+            S3Error::ServiceUnavailable(message.clone()).into_response()
+        }
         s4_cluster::ClusterError::InsufficientCapacity(_) => {
+            metrics::counter!("s4_disk_write_refused_total", "path" => "client").increment(1);
             S3Error::InsufficientStorage.into_response()
         }
         s4_cluster::ClusterError::Placement(msg) if msg.contains("no pool") => {
@@ -384,6 +440,56 @@ mod tests {
         );
     }
 
+    /// A poisoned index is a retry, never a full disk or a server fault, also
+    /// behind a failed rollback whose cause was a lack of room.
+    #[test]
+    fn a_poisoned_index_answers_503_with_retry_after_before_any_lack_of_room() {
+        use s4_core::StorageError;
+        let space = || StorageError::InsufficientSpace {
+            requested: 1,
+            available: 0,
+            reserve: 0,
+        };
+        for error in [
+            StorageError::IndexPoisoned,
+            StorageError::WriteRollbackFailed {
+                cause: Box::new(space()),
+                rollback: Box::new(StorageError::IndexPoisoned),
+            },
+        ] {
+            let response = storage_error_to_response(&error);
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+        let rollback = StorageError::WriteRollbackFailed {
+            cause: Box::new(space()),
+            rollback: Box::new(StorageError::Database("io".into())),
+        };
+        assert_eq!(
+            storage_error_to_response(&rollback).status(),
+            axum::http::StatusCode::INSUFFICIENT_STORAGE
+        );
+        let moved = StorageError::VolumeRetired {
+            volume_id: 3,
+            offset: 7,
+        };
+        assert_eq!(
+            storage_error_to_response(&moved).status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let cluster = s4_cluster::ClusterError::from_storage(StorageError::IndexPoisoned);
+        assert!(cluster.is_index_poisoned());
+        let response = cluster_error_to_response(&cluster);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(response.headers()["retry-after"], "1");
+    }
+
     #[test]
     fn replica_admission_refusals_answer_service_unavailable() {
         for error in [
@@ -419,5 +525,43 @@ mod tests {
         let mut keys: Vec<&str> = copied.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["_s4_storage_class", "owner"]);
+    }
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::storage_error_to_s3;
+    use axum::http::StatusCode;
+    use s4_core::StorageError;
+
+    #[test]
+    fn only_typed_admission_refusals_are_insufficient_storage() {
+        let refusal = StorageError::InsufficientSpace {
+            requested: 100,
+            available: 50,
+            reserve: 20,
+        };
+        assert_eq!(
+            storage_error_to_s3(&refusal).status_code(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        assert_eq!(
+            storage_error_to_s3(&StorageError::IndexPoisoned).status_code(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for error in [
+            StorageError::ChecksumMismatch { key: "key".into() },
+            StorageError::Io(std::io::ErrorKind::StorageFull.into()),
+            StorageError::Database("ENOSPC".into()),
+            StorageError::InvalidOperation {
+                operation: "disk admission".into(),
+                reason: "accounting overflow".into(),
+            },
+        ] {
+            assert_eq!(
+                storage_error_to_s3(&error).status_code(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
     }
 }

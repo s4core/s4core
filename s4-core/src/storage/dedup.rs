@@ -115,6 +115,7 @@ pub struct Deduplicator {
     partition: Keyspace,
     /// Placement group this deduplicator is scoped to.
     pg_id: PlacementGroupId,
+    index: Option<std::sync::Arc<super::IndexDb>>,
 }
 
 impl Deduplicator {
@@ -127,7 +128,27 @@ impl Deduplicator {
     /// * `pg_id` - Placement group this deduplicator is scoped to.
     ///   Use `PlacementGroupId::LOCAL` for single-node deployments.
     pub fn new(partition: Keyspace, pg_id: PlacementGroupId) -> Self {
-        Self { partition, pg_id }
+        Self {
+            partition,
+            pg_id,
+            index: None,
+        }
+    }
+
+    /// Share the opened index's irreversible write state for startup writes.
+    pub(crate) fn with_index(mut self, index: std::sync::Arc<super::IndexDb>) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    fn write_checked<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        match &self.index {
+            Some(index) => index.write_checked(action),
+            None => action(),
+        }
     }
 
     /// Returns the placement group this deduplicator is scoped to.
@@ -155,8 +176,7 @@ impl Deduplicator {
     /// Returns `false` if the keyspace is empty or already uses new format.
     pub fn needs_key_format_migration(&self) -> Result<bool, StorageError> {
         if let Some(guard) = self.partition.iter().next() {
-            let (key_bytes, _) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key_bytes, _) = guard.into_inner().map_err(StorageError::from)?;
             // Old format: 32 bytes (just hash), new format: 36 bytes (PG_ID + hash)
             return Ok(key_bytes.len() == 32);
         }
@@ -169,18 +189,20 @@ impl Deduplicator {
     /// before rebuilding with PG-prefixed keys. The dedup data is always
     /// rebuildable from the objects keyspace via [`build_from_index`](Self::build_from_index).
     pub fn clear_all(&self) -> Result<(), StorageError> {
-        let keys_to_remove: Vec<Vec<u8>> = self
-            .partition
-            .iter()
-            .filter_map(|guard| guard.into_inner().ok().map(|(key_bytes, _)| key_bytes.to_vec()))
-            .collect();
+        self.write_checked(|| {
+            let keys_to_remove: Vec<Vec<u8>> = self
+                .partition
+                .iter()
+                .filter_map(|guard| {
+                    guard.into_inner().ok().map(|(key_bytes, _)| key_bytes.to_vec())
+                })
+                .collect();
 
-        for key in keys_to_remove {
-            self.partition
-                .remove(&key[..])
-                .map_err(|e| StorageError::Database(e.to_string()))?;
-        }
-        Ok(())
+            for key in keys_to_remove {
+                self.partition.remove(&key[..]).map_err(StorageError::from)?;
+            }
+            Ok(())
+        })
     }
 
     /// Computes the SHA-256 hash of the given data.
@@ -215,7 +237,7 @@ impl Deduplicator {
                 Ok(Some((entry.volume_id, entry.offset)))
             }
             Ok(None) => Ok(None),
-            Err(e) => Err(StorageError::Database(e.to_string())),
+            Err(e) => Err(StorageError::from(e)),
         }
     }
 
@@ -233,7 +255,7 @@ impl Deduplicator {
                 Ok(Some(entry))
             }
             Ok(None) => Ok(None),
-            Err(e) => Err(StorageError::Database(e.to_string())),
+            Err(e) => Err(StorageError::from(e)),
         }
     }
 
@@ -291,6 +313,15 @@ impl Deduplicator {
         }
     }
 
+    /// Creates a [`BatchOp`] that removes the entry of this content outright,
+    /// whatever its count: compaction's purge of entries no live record names.
+    pub fn make_remove_op(&self, content_hash: &[u8; 32]) -> BatchOp {
+        BatchOp {
+            keyspace: KeyspaceId::Dedup,
+            action: BatchAction::Delete(self.make_key(content_hash)),
+        }
+    }
+
     /// Creates a [`BatchOp`] to unregister content (decrement or remove ref count).
     ///
     /// Reads the current dedup entry and produces a `BatchOp` that will either:
@@ -337,25 +368,25 @@ impl Deduplicator {
         volume_id: u32,
         offset: u64,
     ) -> Result<(), StorageError> {
-        let pg_key = self.make_key(&content_hash);
-        let existing = self.get_entry(&content_hash)?;
-        let new_entry = match existing {
-            Some(mut entry) => {
-                entry.ref_count += 1;
-                entry
-            }
-            None => DedupEntry {
-                volume_id,
-                offset,
-                ref_count: 1,
-            },
-        };
-        let value = bincode::serialize(&new_entry)
-            .map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.partition
-            .insert(&pg_key[..], &value[..])
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-        Ok(())
+        self.write_checked(|| {
+            let pg_key = self.make_key(&content_hash);
+            let existing = self.get_entry(&content_hash)?;
+            let new_entry = match existing {
+                Some(mut entry) => {
+                    entry.ref_count += 1;
+                    entry
+                }
+                None => DedupEntry {
+                    volume_id,
+                    offset,
+                    ref_count: 1,
+                },
+            };
+            let value = bincode::serialize(&new_entry)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            self.partition.insert(&pg_key[..], &value[..]).map_err(StorageError::from)?;
+            Ok(())
+        })
     }
 
     /// Unregisters content directly (without batch).
@@ -369,23 +400,21 @@ impl Deduplicator {
     /// For concurrent writes, use [`make_unregister_op`](Self::make_unregister_op)
     /// with `IndexDb::batch_write`.
     pub fn unregister_content(&self, content_hash: &[u8; 32]) -> Result<(), StorageError> {
-        let pg_key = self.make_key(content_hash);
-        let existing = self.get_entry(content_hash)?;
-        if let Some(mut entry) = existing {
-            if entry.ref_count <= 1 {
-                self.partition
-                    .remove(&pg_key[..])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
-            } else {
-                entry.ref_count -= 1;
-                let value = bincode::serialize(&entry)
-                    .map_err(|e| StorageError::Serialization(e.to_string()))?;
-                self.partition
-                    .insert(&pg_key[..], &value[..])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
+        self.write_checked(|| {
+            let pg_key = self.make_key(content_hash);
+            let existing = self.get_entry(content_hash)?;
+            if let Some(mut entry) = existing {
+                if entry.ref_count <= 1 {
+                    self.partition.remove(&pg_key[..]).map_err(StorageError::from)?;
+                } else {
+                    entry.ref_count -= 1;
+                    let value = bincode::serialize(&entry)
+                        .map_err(|e| StorageError::Serialization(e.to_string()))?;
+                    self.partition.insert(&pg_key[..], &value[..]).map_err(StorageError::from)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     // ========================================================================
@@ -406,11 +435,11 @@ impl Deduplicator {
     /// compactor's orphan-purge step, which runs before concurrent blob
     /// relocation).
     pub fn remove_entry(&self, content_hash: &[u8; 32]) -> Result<(), StorageError> {
-        let pg_key = self.make_key(content_hash);
-        self.partition
-            .remove(&pg_key[..])
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-        Ok(())
+        self.write_checked(|| {
+            let pg_key = self.make_key(content_hash);
+            self.partition.remove(&pg_key[..]).map_err(StorageError::from)?;
+            Ok(())
+        })
     }
 
     /// Iterates all dedup entries in this placement group.
@@ -427,8 +456,7 @@ impl Deduplicator {
         let mut results = Vec::new();
 
         for guard in self.partition.prefix(pg_prefix) {
-            let (key_bytes, value_bytes) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (key_bytes, value_bytes) = guard.into_inner().map_err(StorageError::from)?;
             if key_bytes.len() != 36 {
                 continue; // skip malformed entries
             }
@@ -459,21 +487,23 @@ impl Deduplicator {
         new_volume_id: u32,
         new_offset: u64,
     ) -> Result<(), StorageError> {
-        let pg_key = self.make_key(content_hash);
-        let existing = self.get_entry(content_hash)?.ok_or_else(|| {
-            StorageError::InvalidData("Cannot update location: dedup entry not found".to_string())
-        })?;
-        let updated = DedupEntry {
-            volume_id: new_volume_id,
-            offset: new_offset,
-            ref_count: existing.ref_count,
-        };
-        let value =
-            bincode::serialize(&updated).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.partition
-            .insert(&pg_key[..], &value[..])
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-        Ok(())
+        self.write_checked(|| {
+            let pg_key = self.make_key(content_hash);
+            let existing = self.get_entry(content_hash)?.ok_or_else(|| {
+                StorageError::InvalidData(
+                    "Cannot update location: dedup entry not found".to_string(),
+                )
+            })?;
+            let updated = DedupEntry {
+                volume_id: new_volume_id,
+                offset: new_offset,
+                ref_count: existing.ref_count,
+            };
+            let value = bincode::serialize(&updated)
+                .map_err(|e| StorageError::Serialization(e.to_string()))?;
+            self.partition.insert(&pg_key[..], &value[..]).map_err(StorageError::from)?;
+            Ok(())
+        })
     }
 
     /// Creates a BatchOp to update the physical location of a dedup entry.
@@ -519,8 +549,7 @@ impl Deduplicator {
         let mut total_references = 0u64;
 
         for guard in self.partition.iter() {
-            let (_, value_bytes) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (_, value_bytes) = guard.into_inner().map_err(StorageError::from)?;
             let entry: DedupEntry = bincode::deserialize(&value_bytes)
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             unique_blobs += 1;
@@ -535,7 +564,7 @@ impl Deduplicator {
     /// Used at startup to determine whether a rebuild from the objects
     /// keyspace is needed (e.g., after Phase 4 migration or data loss).
     pub fn is_empty(&self) -> Result<bool, StorageError> {
-        self.partition.is_empty().map_err(|e| StorageError::Database(e.to_string()))
+        self.partition.is_empty().map_err(StorageError::from)
     }
 
     /// Populates the dedup keyspace from existing index records.

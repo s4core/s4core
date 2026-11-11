@@ -18,11 +18,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::secrets::{secret_from_env, SecretError};
+use s4_core::storage::disk_guard::{DiskConfigError, DiskGuardConfig};
 use s4_features::iam::jwt::generate_secret;
 
 /// Server configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Shared disk monitoring and admission policy.
+    #[serde(default)]
+    pub disk: DiskGuardConfig,
     /// HTTP server settings (bind address, TLS, etc.)
     pub server: ServerConfig,
     /// Storage engine configuration (paths, volumes)
@@ -303,9 +307,13 @@ impl Default for ClusterModeConfig {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(s4_cluster::rebalance::RebalanceConfig::default().concurrent_ranges),
             rebalance_min_free_ratio: std::env::var("S4_REBALANCE_MIN_FREE_RATIO")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(s4_cluster::rebalance::RebalanceConfig::default().min_free_ratio),
+                .map(|raw| parse_rebalance_free_ratio(Some(&raw)).unwrap_or(f64::NAN))
+                .unwrap_or_else(|error| match error {
+                    std::env::VarError::NotPresent => {
+                        s4_cluster::rebalance::RebalanceConfig::default().min_free_ratio
+                    }
+                    std::env::VarError::NotUnicode(_) => f64::NAN,
+                }),
             scrubber_full_scan_days: std::env::var("S4_SCRUBBER_FULL_SCAN_DAYS")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -997,6 +1005,61 @@ impl Default for MetricsConfig {
     }
 }
 
+fn disk_config_from(
+    read: impl Fn(&'static str) -> Result<Option<String>, DiskConfigError>,
+) -> Result<DiskGuardConfig, DiskConfigError> {
+    fn parse<T: std::str::FromStr>(
+        name: &'static str,
+        raw: Option<String>,
+        default: T,
+    ) -> Result<T, DiskConfigError> {
+        match raw {
+            None => Ok(default),
+            Some(raw) => raw.trim().parse().map_err(|_| DiskConfigError {
+                name,
+                reason: "invalid number or integer overflow".into(),
+            }),
+        }
+    }
+    let defaults = DiskGuardConfig::default();
+    DiskGuardConfig::new(
+        parse(
+            "S4_DISK_WARN_RATIO",
+            read("S4_DISK_WARN_RATIO")?,
+            defaults.warn_ratio(),
+        )?,
+        parse(
+            "S4_DISK_RESERVE_RATIO",
+            read("S4_DISK_RESERVE_RATIO")?,
+            defaults.reserve_ratio(),
+        )?,
+        parse(
+            "S4_DISK_RESERVE_BYTES",
+            read("S4_DISK_RESERVE_BYTES")?,
+            defaults.reserve_bytes(),
+        )?,
+        std::time::Duration::from_millis(parse(
+            "S4_DISK_CHECK_INTERVAL_MS",
+            read("S4_DISK_CHECK_INTERVAL_MS")?,
+            1000u64,
+        )?),
+    )
+}
+
+fn parse_rebalance_free_ratio(raw: Option<&str>) -> Result<f64, String> {
+    let Some(raw) = raw else {
+        return Ok(s4_cluster::rebalance::RebalanceConfig::default().min_free_ratio);
+    };
+    let ratio = raw
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "S4_REBALANCE_MIN_FREE_RATIO must be a finite number in [0, 1)".to_string())?;
+    if !ratio.is_finite() || !(0.0..1.0).contains(&ratio) {
+        return Err("S4_REBALANCE_MIN_FREE_RATIO must be a finite number in [0, 1)".into());
+    }
+    Ok(ratio)
+}
+
 impl Config {
     /// Loads configuration from the environment on top of the defaults.
     ///
@@ -1005,10 +1068,32 @@ impl Config {
     /// Fails when a credential is misconfigured (see [`SecurityConfig::from_env`]),
     /// so a broken secret stops the start instead of being replaced by a default.
     pub fn load() -> anyhow::Result<Self> {
-        Ok(Self {
+        let mut config = Self {
+            disk: disk_config_from(|name| match std::env::var(name) {
+                Ok(value) => Ok(Some(value)),
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Err(_) => Err(DiskConfigError {
+                    name,
+                    reason: "must be valid UTF-8".into(),
+                }),
+            })?,
             security: SecurityConfig::from_env()?,
             ..Self::default()
-        })
+        };
+        if config.cluster.is_cluster() {
+            let raw =
+                std::env::var("S4_REBALANCE_MIN_FREE_RATIO").map(Some).or_else(
+                    |error| match error {
+                        std::env::VarError::NotPresent => Ok(None),
+                        _ => Err(anyhow::anyhow!(
+                            "S4_REBALANCE_MIN_FREE_RATIO must be valid UTF-8"
+                        )),
+                    },
+                )?;
+            config.cluster.rebalance_min_free_ratio =
+                parse_rebalance_free_ratio(raw.as_deref()).map_err(anyhow::Error::msg)?;
+        }
+        Ok(config)
     }
 }
 
@@ -1020,6 +1105,7 @@ impl Default for Config {
             .unwrap_or_else(|_| std::env::temp_dir().join("s4-data"));
 
         Self {
+            disk: DiskGuardConfig::default(),
             server: ServerConfig {
                 bind: std::env::var("S4_BIND").unwrap_or_else(|_| "127.0.0.1:9000".to_string()),
                 workers: Some(8),
@@ -1634,5 +1720,73 @@ mod tests {
             config.pool_type = "ec".into();
         });
         assert_eq!(erasure_coded.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+    fn disk(values: &[(&str, &str)]) -> Result<DiskGuardConfig, DiskConfigError> {
+        disk_config_from(|name| {
+            Ok(values.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string()))
+        })
+    }
+    #[test]
+    fn defaults_and_integer_byte_configuration() {
+        let c = disk(&[]).unwrap();
+        assert_eq!(c.warn_ratio(), 0.85);
+        assert_eq!(c.reserve_ratio(), 0.05);
+        assert_eq!(c.reserve_bytes(), 2147483648);
+        assert_eq!(c.check_interval().as_millis(), 1000);
+        let c = disk(&[
+            ("S4_DISK_WARN_RATIO", "0.70"),
+            ("S4_DISK_RESERVE_BYTES", "12582912"),
+            ("S4_DISK_CHECK_INTERVAL_MS", "200"),
+        ])
+        .unwrap();
+        c.validate_capacity(s4_core::storage::capacity::DiskCapacity {
+            total_bytes: 96 * 1024 * 1024,
+            available_bytes: 96 * 1024 * 1024,
+        })
+        .unwrap();
+        assert_eq!(c.effective_reserve(96 * 1024 * 1024), 12582912);
+        assert!(!disk(&[
+            ("S4_DISK_RESERVE_RATIO", "0"),
+            ("S4_DISK_RESERVE_BYTES", "0")
+        ])
+        .unwrap()
+        .reserve_enabled());
+    }
+    #[test]
+    fn malformed_settings_never_fall_back_to_defaults() {
+        for (name, values) in [
+            (
+                "S4_DISK_WARN_RATIO",
+                vec!["", "no", "NaN", "inf", "-0.1", "0.02", "1"],
+            ),
+            (
+                "S4_DISK_RESERVE_RATIO",
+                vec!["", "no", "NaN", "inf", "-0.1", "1"],
+            ),
+            (
+                "S4_DISK_RESERVE_BYTES",
+                vec!["-1", "1.5", "2GiB", "18446744073709551616"],
+            ),
+            (
+                "S4_DISK_CHECK_INTERVAL_MS",
+                vec!["0", "-1", "1.5", "18446744073709551616"],
+            ),
+        ] {
+            for value in values {
+                let error = disk(&[(name, value)]).unwrap_err();
+                assert_eq!(error.name, name, "{value}");
+            }
+        }
+        for value in ["NaN", "inf", "x", "", "-0.1", "1"] {
+            assert!(parse_rebalance_free_ratio(Some(value))
+                .unwrap_err()
+                .contains("S4_REBALANCE_MIN_FREE_RATIO"));
+        }
+        assert_eq!(parse_rebalance_free_ratio(Some("0.2")).unwrap(), 0.2);
     }
 }

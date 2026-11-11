@@ -1,6 +1,6 @@
 # Multipart Upload
 
-> Last updated: 2026-04-25
+> Last updated: 2026-10-25
 
 S4 supports S3-compatible multipart uploads for large files. The AWS CLI and SDKs use multipart upload automatically for files larger than a configurable threshold (typically 8MB).
 
@@ -24,6 +24,30 @@ and validates the requested part list against replica-local multipart metadata.
 Replicas only acknowledge completion if their local durable part records and blob
 references match the selected parts. This prevents a node that missed a part from
 publishing a corrupt composite object.
+
+## Disk Space in Single Mode
+
+UploadPart and UploadPartCopy return HTTP `507` with XML code `InsufficientStorage` when their
+physical allocation cannot preserve the disk reserve. UploadPart also accepts a body without
+Content-Length: it checks room before writing each portion, enforces the upload size limit and
+removes an unfinished tail on refusal. A refused replacement preserves the previous part.
+AWS chunked uploads count decoded data bytes and still validate framing and trailers.
+
+CompleteMultipartUpload reserves space for the manifest and metadata, not another copy of the
+parts. It completes before response headers, so a space refusal is an actual HTTP `507`. The upload
+remains available for retry or abort with its parts intact. Once local completion starts it continues
+even if the HTTP connection closes; a lost response does not establish whether completion succeeded.
+
+AbortMultipartUpload can use the disk reserve for cleanup metadata and returns `507` if it cannot
+fit. Removing part references does not immediately free bytes in volume files.
+
+In cluster mode, session, part, completion and abort mutations require the configured write quorum.
+A full replica refuses data while continuing to accept cleanup that fits in the reserve. When
+space refusals prevent quorum, the coordinator returns `507`; a remaining quorum can still complete
+the request. A refused local completion obtains no new state and preserves its parts for retry.
+Some replicas may already have completed a request that returned a cluster error or lost its response.
+Updated nodes keep deferred delivery until space returns; older coordinators may return `503`
+during a rolling upgrade.
 
 ## AWS CLI
 

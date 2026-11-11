@@ -290,6 +290,35 @@ impl QuorumWriteCoordinator {
         super::takes_class(&self.rpc_client, self.local_node_id, node, decision.class)
     }
 
+    fn full_data_replicas(
+        &self,
+        decision: &PlacementDecision,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Vec<NodeId>, ClusterError> {
+        if self.storage.data_write_kind(bucket, key)
+            != s4_core::storage::disk_guard::WriteKind::ClientData
+        {
+            return Ok(Vec::new());
+        }
+        let full: Vec<_> = decision
+            .replicas
+            .iter()
+            .copied()
+            .filter(|node| {
+                self.rpc_client.node_disk_state(*node).is_some_and(|report| report.fresh_full())
+            })
+            .collect();
+        let candidates: Vec<_> =
+            decision.replicas.iter().copied().filter(|node| !full.contains(node)).collect();
+        if !full.is_empty() && !decision.write_rule.met(&candidates) {
+            return Err(ClusterError::InsufficientCapacity(
+                "fresh disk announcements leave no possible write quorum".into(),
+            ));
+        }
+        Ok(full)
+    }
+
     /// Attach native multipart storage for cluster-mode multipart quorum writes.
     pub fn with_multipart_storage(mut self, storage: Arc<dyn MultipartReplicaStorage>) -> Self {
         self.multipart_storage = Some(storage);
@@ -336,6 +365,9 @@ impl QuorumWriteCoordinator {
         match uploads.bring_to(bucket, key, upload_id, None).await {
             crate::rebalance::UploadHandedOver::InStep { .. }
             | crate::rebalance::UploadHandedOver::Gone => Ok(()),
+            crate::rebalance::UploadHandedOver::NoRoom(why) => {
+                Err(ClusterError::InsufficientCapacity(why))
+            }
             crate::rebalance::UploadHandedOver::Failed(why)
             | crate::rebalance::UploadHandedOver::Damaged(why) => {
                 Err(ClusterError::Unavailable(format!(
@@ -493,6 +525,7 @@ impl QuorumWriteCoordinator {
         hlc: HlcTimestamp,
         fence: Option<LeaseFence>,
     ) -> Result<(QuorumWriteResult, Option<HlcTimestamp>), ClusterError> {
+        let full_replicas = self.full_data_replicas(decision, bucket, key)?;
         let replicas = &decision.replicas;
         let operation_id = uuid::Uuid::new_v4().as_u128();
         let content_hash = compute_sha256(data);
@@ -504,6 +537,19 @@ impl QuorumWriteCoordinator {
         let mut handles = Vec::with_capacity(replicas.len());
 
         for &node_id in replicas {
+            if full_replicas.contains(&node_id) {
+                let hints = self.hints.clone();
+                let hint = HintEntry::written(bucket, key, hlc);
+                handles.push(tokio::spawn(async move {
+                    let outcome = ReplicaResult::NoRoom {
+                        node_id,
+                        error: "fresh disk announcement is full".into(),
+                    };
+                    hint_if_failed(&hints, &outcome, hint);
+                    outcome
+                }));
+                continue;
+            }
             if !self.takes(node_id, decision) {
                 continue;
             }
@@ -552,10 +598,7 @@ impl QuorumWriteCoordinator {
                             node_id,
                             by: HlcTimestamp::of_record(&by),
                         },
-                        Ok(Err(e)) => ReplicaResult::Failure {
-                            node_id,
-                            error: format!("local storage error: {e}"),
-                        },
+                        Ok(Err(e)) => ReplicaResult::from_storage_error(node_id, e),
                         Err(_) => ReplicaResult::Failure {
                             node_id,
                             error: "local write timeout".into(),
@@ -592,6 +635,10 @@ impl QuorumWriteCoordinator {
                     let result = timeout(timeout_dur, client.send_write(node_id, request)).await;
 
                     let outcome = match result {
+                        Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => match &resp.superseded_by {
                             Some(by) => ReplicaResult::Superseded {
                                 node_id,
@@ -630,6 +677,25 @@ impl QuorumWriteCoordinator {
                 })
             };
 
+            let handle = if node_id == self.local_node_id {
+                let hints = self.hints.clone();
+                let hint = HintEntry::written(bucket, key, hlc);
+                tokio::spawn(async move {
+                    let outcome = match handle.await {
+                        Ok(outcome) => outcome,
+                        Err(error) => ReplicaResult::Failure {
+                            node_id,
+                            error: error.to_string(),
+                        },
+                    };
+                    if outcome.no_room_node().is_some() || outcome.poisoned_node().is_some() {
+                        hint_if_failed(&hints, &outcome, hint);
+                    }
+                    outcome
+                })
+            } else {
+                handle
+            };
             handles.push(handle);
         }
 
@@ -640,7 +706,13 @@ impl QuorumWriteCoordinator {
         let acked_nodes: Vec<NodeId> = acked.iter().map(|r| r.node_id()).collect();
 
         if let Some((needed, achieved)) = decision.write_rule.unmet(&acked_nodes) {
-            return Err(ClusterError::QuorumNotMet { needed, achieved });
+            return Err(rule_failure(
+                &decision.write_rule,
+                &acked_nodes,
+                &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+                needed,
+                achieved,
+            ));
         }
 
         // Extract ETag from the first successful response, or compute it as
@@ -816,12 +888,12 @@ impl QuorumWriteCoordinator {
                         expected.node_id,
                     )
                     .await
-                    .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                    .map_err(local_quorum_storage_error)?;
             } else {
                 self.storage
                     .delete_object(bucket, key)
                     .await
-                    .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                    .map_err(local_quorum_storage_error)?;
             }
             return Ok((
                 QuorumDeleteResult {
@@ -889,10 +961,7 @@ impl QuorumWriteCoordinator {
                             node_id,
                             etag: String::new(),
                         },
-                        Ok(Err(e)) => ReplicaResult::Failure {
-                            node_id,
-                            error: format!("local delete error: {e}"),
-                        },
+                        Ok(Err(e)) => ReplicaResult::from_storage_error(node_id, e),
                         Err(_) => ReplicaResult::Failure {
                             node_id,
                             error: "local delete timeout".into(),
@@ -925,6 +994,10 @@ impl QuorumWriteCoordinator {
                 tokio::spawn(async move {
                     let result = timeout(timeout_dur, client.send_delete(node_id, request)).await;
                     let outcome = match result {
+                        Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => match &resp.superseded_by {
                             Some(by) => ReplicaResult::Superseded {
                                 node_id,
@@ -963,6 +1036,25 @@ impl QuorumWriteCoordinator {
                 })
             };
 
+            let handle = if node_id == self.local_node_id {
+                let hints = self.hints.clone();
+                let hint = HintEntry::deleted(bucket, key, hlc);
+                tokio::spawn(async move {
+                    let outcome = match handle.await {
+                        Ok(outcome) => outcome,
+                        Err(error) => ReplicaResult::Failure {
+                            node_id,
+                            error: error.to_string(),
+                        },
+                    };
+                    if outcome.no_room_node().is_some() || outcome.poisoned_node().is_some() {
+                        hint_if_failed(&hints, &outcome, hint);
+                    }
+                    outcome
+                })
+            } else {
+                handle
+            };
             handles.push(handle);
         }
 
@@ -973,7 +1065,13 @@ impl QuorumWriteCoordinator {
         let acked = acked_nodes.len() as u8;
 
         if let Some((needed, achieved)) = decision.write_rule.unmet(&acked_nodes) {
-            return Err(ClusterError::QuorumNotMet { needed, achieved });
+            return Err(rule_failure(
+                &decision.write_rule,
+                &acked_nodes,
+                &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+                needed,
+                achieved,
+            ));
         }
 
         Ok((
@@ -1055,7 +1153,7 @@ impl QuorumWriteCoordinator {
                     layout,
                 )
                 .await
-                .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                .map_err(local_quorum_storage_error)?;
             return Ok(QuorumDeleteResult {
                 replicas_acked: 1,
                 replicas_total: 1,
@@ -1095,10 +1193,7 @@ impl QuorumWriteCoordinator {
                             node_id,
                             etag: String::new(),
                         },
-                        Ok(Err(e)) => ReplicaResult::Failure {
-                            node_id,
-                            error: format!("local detach error: {e}"),
-                        },
+                        Ok(Err(e)) => ReplicaResult::from_storage_error(node_id, e),
                         Err(_) => ReplicaResult::Failure {
                             node_id,
                             error: "local detach timeout".into(),
@@ -1127,6 +1222,10 @@ impl QuorumWriteCoordinator {
                     )
                     .await;
                     match result {
+                        Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => ReplicaResult::Success {
                             node_id,
                             etag: String::new(),
@@ -1153,7 +1252,11 @@ impl QuorumWriteCoordinator {
         let results = self.collect_quorum_results(handles, &decision.write_rule).await?;
         let acked_nodes: Vec<_> =
             results.iter().filter(|r| r.is_success()).map(|r| r.node_id()).collect();
-        require_write_rule(&decision.write_rule, &acked_nodes)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked_nodes,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
         let acked = acked_nodes.len() as u8;
 
         Ok(QuorumDeleteResult {
@@ -1228,7 +1331,7 @@ impl QuorumWriteCoordinator {
                     data,
                 )
                 .await
-                .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                .map_err(local_quorum_storage_error)?;
             return Ok(QuorumDeleteResult {
                 replicas_acked: 1,
                 replicas_total: 1,
@@ -1278,10 +1381,7 @@ impl QuorumWriteCoordinator {
                             node_id,
                             error: "local attach found no matching generation".into(),
                         },
-                        Ok(Err(e)) => ReplicaResult::Failure {
-                            node_id,
-                            error: format!("local attach error: {e}"),
-                        },
+                        Ok(Err(e)) => ReplicaResult::from_storage_error(node_id, e),
                         Err(_) => ReplicaResult::Failure {
                             node_id,
                             error: "local attach timeout".into(),
@@ -1311,6 +1411,10 @@ impl QuorumWriteCoordinator {
                     match result {
                         // As above: success is not enough, the replica has to
                         // have taken the bytes.
+                        Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success && resp.attached => ReplicaResult::Success {
                             node_id,
                             etag: String::new(),
@@ -1318,6 +1422,10 @@ impl QuorumWriteCoordinator {
                         Ok(Ok(resp)) if resp.epoch_mismatch => {
                             ReplicaResult::EpochMismatch { node_id }
                         }
+                        Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => ReplicaResult::Failure {
                             node_id,
                             error: "replica attach found no matching generation".into(),
@@ -1341,7 +1449,11 @@ impl QuorumWriteCoordinator {
         let results = self.collect_quorum_results(handles, &decision.write_rule).await?;
         let acked_nodes: Vec<_> =
             results.iter().filter(|r| r.is_success()).map(|r| r.node_id()).collect();
-        require_write_rule(&decision.write_rule, &acked_nodes)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked_nodes,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
         let acked = acked_nodes.len() as u8;
 
         Ok(QuorumDeleteResult {
@@ -1418,13 +1530,7 @@ impl QuorumWriteCoordinator {
                             },
                             written,
                         ),
-                        Ok(Err(e)) => (
-                            ReplicaResult::Failure {
-                                node_id,
-                                error: format!("local namespace restore error: {e}"),
-                            },
-                            false,
-                        ),
+                        Ok(Err(e)) => (ReplicaResult::from_storage_error(node_id, e), false),
                         Err(_) => (
                             ReplicaResult::Failure {
                                 node_id,
@@ -1454,6 +1560,13 @@ impl QuorumWriteCoordinator {
                     )
                     .await
                     {
+                        Ok(Ok(resp)) if resp.no_room => (
+                            ReplicaResult::NoRoom {
+                                node_id,
+                                error: resp.error,
+                            },
+                            false,
+                        ),
                         Ok(Ok(resp)) if resp.success => (
                             ReplicaResult::Success {
                                 node_id,
@@ -1487,6 +1600,7 @@ impl QuorumWriteCoordinator {
         }
 
         let mut acked = Vec::new();
+        let mut results = Vec::new();
         for handle in handles {
             match handle.await {
                 Ok((result, written)) => {
@@ -1496,6 +1610,7 @@ impl QuorumWriteCoordinator {
                     if written {
                         restored = restored.saturating_add(1);
                     }
+                    results.push(result);
                 }
                 Err(error) => {
                     error!(error = %error, "namespace restore task panicked");
@@ -1503,7 +1618,11 @@ impl QuorumWriteCoordinator {
             }
         }
 
-        require_write_rule(&decision.write_rule, &acked)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
 
         Ok(restored)
     }
@@ -1536,12 +1655,26 @@ impl QuorumWriteCoordinator {
         self.admit_placement(&decision, bucket, key)?;
         let hints_uploads = self.hints_uploads(&decision);
         let metadata = self.metadata_with_pool_storage_class(decision.pool_id, metadata);
+        let full_replicas = self.full_data_replicas(&decision, bucket, key)?;
         let replicas = &decision.replicas;
         let operation_id = uuid::Uuid::new_v4().as_u128();
         let replicas_total = replicas.len() as u8;
         let mut handles = Vec::with_capacity(replicas.len());
 
         for &node_id in replicas {
+            if full_replicas.contains(&node_id) {
+                let hints = self.hints.clone();
+                let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
+                handles.push(tokio::spawn(async move {
+                    let outcome = MultipartReplicaResult::NoRoom {
+                        node_id,
+                        error: "fresh disk announcement is full".into(),
+                    };
+                    hint_multipart_if_failed(&hints, &outcome, hint);
+                    outcome
+                }));
+                continue;
+            }
             let handle = if node_id == self.local_node_id {
                 let storage = self.multipart_storage.clone().ok_or_else(|| {
                     ClusterError::Config("multipart storage not configured".into())
@@ -1571,10 +1704,7 @@ impl QuorumWriteCoordinator {
                             etag: String::new(),
                             part_record: None,
                         },
-                        Ok(Err(e)) => MultipartReplicaResult::Failure {
-                            node_id,
-                            error: e.to_string(),
-                        },
+                        Ok(Err(e)) => MultipartReplicaResult::from_storage_error(node_id, e),
                         Err(_) => MultipartReplicaResult::Failure {
                             node_id,
                             error: "local multipart create timeout".into(),
@@ -1600,6 +1730,10 @@ impl QuorumWriteCoordinator {
                     let result =
                         timeout(timeout_dur, client.send_multipart_create(node_id, request)).await;
                     match result {
+                        Ok(Ok(resp)) if resp.no_room => MultipartReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => MultipartReplicaResult::Success {
                             node_id,
                             etag: String::new(),
@@ -1620,7 +1754,8 @@ impl QuorumWriteCoordinator {
                     }
                 })
             };
-            let handle = if node_id != self.local_node_id && hints_uploads {
+            let self_local = self.local_node_id;
+            let handle = {
                 let hints = self.hints.clone();
                 let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
                 tokio::spawn(async move {
@@ -1631,11 +1766,11 @@ impl QuorumWriteCoordinator {
                             error: error.to_string(),
                         },
                     };
-                    hint_multipart_if_failed(&hints, &result, hint);
+                    if hints_uploads && node_id != self_local || result.no_room_node().is_some() {
+                        hint_multipart_if_failed(&hints, &result, hint);
+                    }
                     result
                 })
-            } else {
-                handle
             };
             handles.push(handle);
         }
@@ -1645,7 +1780,11 @@ impl QuorumWriteCoordinator {
             .await?;
         let acked_nodes: Vec<_> =
             results.iter().filter(|r| r.is_success()).map(|r| r.node_id()).collect();
-        require_write_rule(&decision.write_rule, &acked_nodes)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked_nodes,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
         let acked = acked_nodes.len() as u8;
 
         Ok(QuorumMultipartCreateResult {
@@ -1721,6 +1860,7 @@ impl QuorumWriteCoordinator {
     {
         let decision = self.router.route(bucket, key)?;
         self.admit_placement(&decision, bucket, key)?;
+        let full_replicas = self.full_data_replicas(&decision, bucket, key)?;
         self.align_upload(&decision, bucket, key, upload_id).await?;
         let hints_uploads = self.hints_uploads(&decision);
         let replicas = &decision.replicas;
@@ -1732,6 +1872,19 @@ impl QuorumWriteCoordinator {
         let timeout_dur = self.multipart_transfer_timeout(content_length);
 
         for &node_id in replicas {
+            if full_replicas.contains(&node_id) {
+                let hints = self.hints.clone();
+                let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
+                handles.push(tokio::spawn(async move {
+                    let outcome = MultipartReplicaResult::NoRoom {
+                        node_id,
+                        error: "fresh disk announcement is full".into(),
+                    };
+                    hint_multipart_if_failed(&hints, &outcome, hint);
+                    outcome
+                }));
+                continue;
+            }
             let handle = if node_id == self.local_node_id {
                 let storage = self.multipart_storage.clone().ok_or_else(|| {
                     ClusterError::Config("multipart storage not configured".into())
@@ -1745,10 +1898,15 @@ impl QuorumWriteCoordinator {
                         timeout(timeout_dur, storage.get_multipart_session(&upload_id)).await;
                     match session {
                         Ok(Ok(_)) => {}
-                        Ok(Err(_)) => {
-                            return MultipartReplicaResult::Failure {
-                                node_id,
-                                error: "NoSuchUpload".to_string(),
+                        Ok(Err(error)) => {
+                            return match error {
+                                s4_core::StorageError::MultipartUploadNotFound { .. } => {
+                                    MultipartReplicaResult::Failure {
+                                        node_id,
+                                        error: "NoSuchUpload".into(),
+                                    }
+                                }
+                                error => MultipartReplicaResult::from_storage_error(node_id, error),
                             };
                         }
                         Err(_) => {
@@ -1776,10 +1934,7 @@ impl QuorumWriteCoordinator {
                             etag: part.etag_md5_hex.clone(),
                             part_record: Some(part),
                         },
-                        Ok(Err(e)) => MultipartReplicaResult::Failure {
-                            node_id,
-                            error: e.to_string(),
-                        },
+                        Ok(Err(e)) => MultipartReplicaResult::from_storage_error(node_id, e),
                         Err(_) => MultipartReplicaResult::Failure {
                             node_id,
                             error: "local multipart part timeout".into(),
@@ -1817,6 +1972,10 @@ impl QuorumWriteCoordinator {
                     )
                     .await;
                     match result {
+                        Ok(Ok(resp)) if resp.no_room => MultipartReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => {
                             let part_record = if resp.part_record.is_empty() {
                                 None
@@ -1853,7 +2012,8 @@ impl QuorumWriteCoordinator {
                     }
                 })
             };
-            let handle = if node_id != self.local_node_id && hints_uploads {
+            let self_local = self.local_node_id;
+            let handle = {
                 let hints = self.hints.clone();
                 let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
                 tokio::spawn(async move {
@@ -1864,11 +2024,11 @@ impl QuorumWriteCoordinator {
                             error: error.to_string(),
                         },
                     };
-                    hint_multipart_if_failed(&hints, &result, hint);
+                    if hints_uploads && node_id != self_local || result.no_room_node().is_some() {
+                        hint_multipart_if_failed(&hints, &result, hint);
+                    }
                     result
                 })
-            } else {
-                handle
             };
             handles.push(handle);
         }
@@ -1903,7 +2063,13 @@ impl QuorumWriteCoordinator {
                     upload_id: upload_id.to_string(),
                 });
             }
-            return Err(ClusterError::QuorumNotMet { needed, achieved });
+            return Err(rule_failure(
+                &decision.write_rule,
+                &acked_nodes,
+                &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+                needed,
+                achieved,
+            ));
         }
 
         let etag = acked
@@ -1986,7 +2152,13 @@ impl QuorumWriteCoordinator {
 
         if joint && !valid_plans.is_empty() {
             if let Some((needed, achieved)) = decision.write_rule.unmet(&valid_nodes) {
-                return Err(ClusterError::QuorumNotMet { needed, achieved });
+                return Err(rule_failure(
+                    &decision.write_rule,
+                    &valid_nodes,
+                    &[],
+                    needed,
+                    achieved,
+                ));
             }
         }
         if (valid_plans.len() as u8) < write_quorum {
@@ -2060,10 +2232,15 @@ impl QuorumWriteCoordinator {
                         timeout(timeout_dur, storage.get_multipart_session(&upload_id)).await;
                     let session = match session {
                         Ok(Ok(session)) => session,
-                        Ok(Err(_)) => {
+                        Ok(Err(error)) => {
                             return MultipartInspectResult::Failure {
                                 node_id,
-                                error: "NoSuchUpload".to_string(),
+                                error: match error {
+                                    s4_core::StorageError::MultipartUploadNotFound { .. } => {
+                                        "NoSuchUpload".into()
+                                    }
+                                    error => error.to_string(),
+                                },
                             };
                         }
                         Err(_) => {
@@ -2295,6 +2472,7 @@ impl QuorumWriteCoordinator {
     ) -> Result<QuorumMultipartCompleteResult, ClusterError> {
         let decision = self.router.route(bucket, key)?;
         self.admit_placement(&decision, bucket, key)?;
+        let full_replicas = self.full_data_replicas(&decision, bucket, key)?;
         self.align_upload(&decision, bucket, key, upload_id).await?;
         let mut plan = self
             .prepare_multipart_complete(&decision, bucket, key, upload_id, manifest_parts)
@@ -2321,6 +2499,19 @@ impl QuorumWriteCoordinator {
         let mut handles = Vec::with_capacity(replicas.len());
 
         for &node_id in replicas {
+            if full_replicas.contains(&node_id) {
+                let hints = self.hints.clone();
+                let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
+                handles.push(tokio::spawn(async move {
+                    let outcome = MultipartReplicaResult::NoRoom {
+                        node_id,
+                        error: "fresh disk announcement is full".into(),
+                    };
+                    hint_multipart_if_failed(&hints, &outcome, hint);
+                    outcome
+                }));
+                continue;
+            }
             let handle = if node_id == self.local_node_id {
                 let storage = self.multipart_storage.clone().ok_or_else(|| {
                     ClusterError::Config("multipart storage not configured".into())
@@ -2339,24 +2530,6 @@ impl QuorumWriteCoordinator {
                 let timeout_dur = self.timeouts.replica_write_timeout;
 
                 tokio::spawn(async move {
-                    let session =
-                        timeout(timeout_dur, storage.mark_session_completing(&upload_id)).await;
-                    let session = match session {
-                        Ok(Ok(session)) => session,
-                        Ok(Err(_)) => {
-                            return MultipartReplicaResult::Failure {
-                                node_id,
-                                error: "NoSuchUpload".to_string(),
-                            };
-                        }
-                        Err(_) => {
-                            return MultipartReplicaResult::Failure {
-                                node_id,
-                                error: "local multipart complete mark timeout".into(),
-                            };
-                        }
-                    };
-
                     let result = timeout(
                         timeout_dur,
                         storage.complete_multipart_native(
@@ -2377,20 +2550,11 @@ impl QuorumWriteCoordinator {
                             etag: String::new(),
                             part_record: None,
                         },
-                        Ok(Err(e)) => {
-                            let _ = storage.revert_session_to_open(&session.upload_id).await;
-                            MultipartReplicaResult::Failure {
-                                node_id,
-                                error: e.to_string(),
-                            }
-                        }
-                        Err(_) => {
-                            let _ = storage.revert_session_to_open(&session.upload_id).await;
-                            MultipartReplicaResult::Failure {
-                                node_id,
-                                error: "local multipart complete timeout".into(),
-                            }
-                        }
+                        Ok(Err(e)) => MultipartReplicaResult::from_storage_error(node_id, e),
+                        Err(_) => MultipartReplicaResult::Failure {
+                            node_id,
+                            error: "local multipart complete timeout".into(),
+                        },
                     }
                 })
             } else {
@@ -2418,6 +2582,10 @@ impl QuorumWriteCoordinator {
                     )
                     .await;
                     match result {
+                        Ok(Ok(resp)) if resp.no_room => MultipartReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => MultipartReplicaResult::Success {
                             node_id,
                             etag: String::new(),
@@ -2438,7 +2606,8 @@ impl QuorumWriteCoordinator {
                     }
                 })
             };
-            let handle = if node_id != self.local_node_id {
+            let self_local = self.local_node_id;
+            let handle = {
                 let hints = self.hints.clone();
                 let hint = HintEntry::written(bucket, key, hlc);
                 tokio::spawn(async move {
@@ -2449,11 +2618,11 @@ impl QuorumWriteCoordinator {
                             error: error.to_string(),
                         },
                     };
-                    hint_multipart_if_failed(&hints, &result, hint);
+                    if node_id != self_local || result.no_room_node().is_some() {
+                        hint_multipart_if_failed(&hints, &result, hint);
+                    }
                     result
                 })
-            } else {
-                handle
             };
             handles.push(handle);
         }
@@ -2470,7 +2639,13 @@ impl QuorumWriteCoordinator {
                     upload_id: upload_id.to_string(),
                 });
             }
-            return Err(ClusterError::QuorumNotMet { needed, achieved });
+            return Err(rule_failure(
+                &decision.write_rule,
+                &acked_nodes,
+                &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+                needed,
+                achieved,
+            ));
         }
 
         Ok(QuorumMultipartCompleteResult {
@@ -2541,21 +2716,25 @@ impl QuorumWriteCoordinator {
                                     etag: String::new(),
                                     part_record: None,
                                 },
-                                Ok(Err(e)) => MultipartReplicaResult::Failure {
-                                    node_id,
-                                    error: e.to_string(),
-                                },
+                                Ok(Err(e)) => {
+                                    MultipartReplicaResult::from_storage_error(node_id, e)
+                                }
                                 Err(_) => MultipartReplicaResult::Failure {
                                     node_id,
                                     error: "local multipart abort timeout".into(),
                                 },
                             }
                         }
-                        Ok(Err(_)) => MultipartReplicaResult::Success {
-                            node_id,
-                            etag: String::new(),
-                            part_record: None,
-                        },
+                        Ok(Err(s4_core::StorageError::MultipartUploadNotFound { .. })) => {
+                            MultipartReplicaResult::Success {
+                                node_id,
+                                etag: String::new(),
+                                part_record: None,
+                            }
+                        }
+                        Ok(Err(error)) => {
+                            MultipartReplicaResult::from_storage_error(node_id, error)
+                        }
                         Err(_) => MultipartReplicaResult::Failure {
                             node_id,
                             error: "local multipart abort lookup timeout".into(),
@@ -2577,6 +2756,10 @@ impl QuorumWriteCoordinator {
                     let result =
                         timeout(timeout_dur, client.send_multipart_abort(node_id, request)).await;
                     match result {
+                        Ok(Ok(resp)) if resp.no_room => MultipartReplicaResult::NoRoom {
+                            node_id,
+                            error: resp.error,
+                        },
                         Ok(Ok(resp)) if resp.success => MultipartReplicaResult::Success {
                             node_id,
                             etag: String::new(),
@@ -2597,7 +2780,8 @@ impl QuorumWriteCoordinator {
                     }
                 })
             };
-            let handle = if node_id != self.local_node_id && hints_uploads {
+            let self_local = self.local_node_id;
+            let handle = {
                 let hints = self.hints.clone();
                 let hint = HintEntry::multipart(bucket, key, upload_id, self.clock.now());
                 tokio::spawn(async move {
@@ -2608,11 +2792,11 @@ impl QuorumWriteCoordinator {
                             error: error.to_string(),
                         },
                     };
-                    hint_multipart_if_failed(&hints, &result, hint);
+                    if hints_uploads && node_id != self_local || result.no_room_node().is_some() {
+                        hint_multipart_if_failed(&hints, &result, hint);
+                    }
                     result
                 })
-            } else {
-                handle
             };
             handles.push(handle);
         }
@@ -2622,7 +2806,11 @@ impl QuorumWriteCoordinator {
             .await?;
         let acked_nodes: Vec<_> =
             results.iter().filter(|r| r.is_success()).map(|r| r.node_id()).collect();
-        require_write_rule(&decision.write_rule, &acked_nodes)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked_nodes,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
         let acked = acked_nodes.len() as u8;
 
         Ok(QuorumMultipartCreateResult {
@@ -2652,7 +2840,7 @@ impl QuorumWriteCoordinator {
             .storage
             .put_object(bucket, key, data, content_type, &metadata_with_hlc)
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(local_quorum_storage_error)?;
 
         debug!(
             bucket = %bucket,
@@ -2759,6 +2947,10 @@ impl QuorumWriteCoordinator {
                 let result = timeout(timeout_dur, client.send_write(node_id, request)).await;
 
                 let outcome = match result {
+                    Ok(Ok(resp)) if resp.no_room => ReplicaResult::NoRoom {
+                        node_id,
+                        error: resp.error,
+                    },
                     Ok(Ok(resp)) if resp.success => ReplicaResult::Success {
                         node_id,
                         etag: String::new(),
@@ -2806,7 +2998,11 @@ impl QuorumWriteCoordinator {
         if local_acked {
             acked_nodes.push(self.local_node_id);
         }
-        require_write_rule(&decision.write_rule, &acked_nodes)?;
+        require_write_rule(
+            &decision.write_rule,
+            &acked_nodes,
+            &results.iter().filter_map(|r| r.no_room_node()).collect::<Vec<_>>(),
+        )?;
 
         info!(
             bucket = %bucket,
@@ -2885,6 +3081,13 @@ impl QuorumWriteCoordinator {
             }
         }
 
+        let poisoned: Vec<_> = results.iter().filter_map(|r| r.poisoned_node()).collect();
+        let no_room: Vec<_> = results.iter().filter_map(|r| r.no_room_node()).collect();
+        if rule.no_room_in_unmet(&acked, &poisoned) && !rule.no_room_in_unmet(&acked, &no_room) {
+            return Err(ClusterError::IndexPoisoned(
+                "a required replica must recover its poisoned index".into(),
+            ));
+        }
         Ok(results)
     }
 
@@ -2948,6 +3151,13 @@ impl QuorumWriteCoordinator {
             }
         }
 
+        let poisoned: Vec<_> = results.iter().filter_map(|r| r.poisoned_node()).collect();
+        let no_room: Vec<_> = results.iter().filter_map(|r| r.no_room_node()).collect();
+        if rule.no_room_in_unmet(&acked, &poisoned) && !rule.no_room_in_unmet(&acked, &no_room) {
+            return Err(ClusterError::IndexPoisoned(
+                "a required replica must recover its poisoned index".into(),
+            ));
+        }
         Ok(results)
     }
 
@@ -3029,6 +3239,14 @@ impl QuorumWriteCoordinator {
 #[derive(Debug)]
 #[allow(dead_code)]
 enum ReplicaResult {
+    IndexPoisoned {
+        node_id: NodeId,
+        error: String,
+    },
+    NoRoom {
+        node_id: NodeId,
+        error: String,
+    },
     Success {
         node_id: NodeId,
         etag: String,
@@ -3056,6 +3274,14 @@ enum ReplicaResult {
 
 #[derive(Debug)]
 enum MultipartReplicaResult {
+    IndexPoisoned {
+        node_id: NodeId,
+        error: String,
+    },
+    NoRoom {
+        node_id: NodeId,
+        error: String,
+    },
     Success {
         node_id: NodeId,
         etag: String,
@@ -3097,8 +3323,31 @@ impl MultipartInspectResult {
 }
 
 impl MultipartReplicaResult {
+    fn from_storage_error(node_id: NodeId, error: s4_core::StorageError) -> Self {
+        Self::from_remote_error(node_id, ClusterError::from_storage(error))
+    }
+    fn poisoned_node(&self) -> Option<NodeId> {
+        if let Self::IndexPoisoned { node_id, error } = self {
+            debug!(%node_id, %error, "replica waits for index recovery");
+            Some(*node_id)
+        } else {
+            None
+        }
+    }
+    fn no_room_node(&self) -> Option<NodeId> {
+        if let Self::NoRoom { node_id, error } = self {
+            debug!(%node_id, %error, "replica waits for disk space");
+            Some(*node_id)
+        } else {
+            None
+        }
+    }
     fn from_remote_error(node_id: NodeId, error: ClusterError) -> Self {
-        if is_replica_admission_refusal(&error) {
+        if let ClusterError::NoRoom(error) = error {
+            Self::NoRoom { node_id, error }
+        } else if let ClusterError::IndexPoisoned(error) = error {
+            Self::IndexPoisoned { node_id, error }
+        } else if is_replica_fencing_refusal(&error) {
             Self::Fenced {
                 node_id,
                 error: error.to_string(),
@@ -3114,7 +3363,9 @@ impl MultipartReplicaResult {
     /// Only a missed operation may be replayed as repair; a refusal must not land.
     fn hint_target(&self) -> Option<NodeId> {
         match self {
-            Self::Failure { node_id, .. } => Some(*node_id),
+            Self::Failure { node_id, .. }
+            | Self::NoRoom { node_id, .. }
+            | Self::IndexPoisoned { node_id, .. } => Some(*node_id),
             _ => None,
         }
     }
@@ -3150,14 +3401,39 @@ impl MultipartReplicaResult {
             MultipartReplicaResult::Success { node_id, .. }
             | MultipartReplicaResult::Failure { node_id, .. }
             | MultipartReplicaResult::EpochMismatch { node_id }
-            | MultipartReplicaResult::Fenced { node_id, .. } => *node_id,
+            | MultipartReplicaResult::Fenced { node_id, .. }
+            | MultipartReplicaResult::IndexPoisoned { node_id, .. }
+            | MultipartReplicaResult::NoRoom { node_id, .. } => *node_id,
         }
     }
 }
 
 impl ReplicaResult {
+    fn from_storage_error(node_id: NodeId, error: s4_core::StorageError) -> Self {
+        Self::from_remote_error(node_id, ClusterError::from_storage(error))
+    }
+    fn poisoned_node(&self) -> Option<NodeId> {
+        if let Self::IndexPoisoned { node_id, error } = self {
+            debug!(%node_id, %error, "replica waits for index recovery");
+            Some(*node_id)
+        } else {
+            None
+        }
+    }
+    fn no_room_node(&self) -> Option<NodeId> {
+        if let Self::NoRoom { node_id, error } = self {
+            debug!(%node_id, %error, "replica waits for disk space");
+            Some(*node_id)
+        } else {
+            None
+        }
+    }
     fn from_remote_error(node_id: NodeId, error: ClusterError) -> Self {
-        if is_replica_admission_refusal(&error) {
+        if let ClusterError::NoRoom(error) = error {
+            Self::NoRoom { node_id, error }
+        } else if let ClusterError::IndexPoisoned(error) = error {
+            Self::IndexPoisoned { node_id, error }
+        } else if is_replica_fencing_refusal(&error) {
             Self::Fenced {
                 node_id,
                 error: error.to_string(),
@@ -3183,13 +3459,15 @@ impl ReplicaResult {
             | ReplicaResult::Superseded { node_id, .. }
             | ReplicaResult::Failure { node_id, .. }
             | ReplicaResult::EpochMismatch { node_id }
-            | ReplicaResult::Fenced { node_id, .. } => *node_id,
+            | ReplicaResult::Fenced { node_id, .. }
+            | ReplicaResult::IndexPoisoned { node_id, .. }
+            | ReplicaResult::NoRoom { node_id, .. } => *node_id,
         }
     }
 }
 
 /// Keep an explicit refusal distinct from failures that hinted handoff repairs.
-fn is_replica_admission_refusal(error: &ClusterError) -> bool {
+fn is_replica_fencing_refusal(error: &ClusterError) -> bool {
     matches!(
         error,
         ClusterError::ReplicaFenced(_) | ClusterError::PlacementGenerationFenced { .. }
@@ -3197,10 +3475,37 @@ fn is_replica_admission_refusal(error: &ClusterError) -> bool {
 }
 
 /// Checks every layout's acknowledgement requirement.
-fn require_write_rule(rule: &WriteRule, acked: &[NodeId]) -> Result<(), ClusterError> {
+fn require_write_rule(
+    rule: &WriteRule,
+    acked: &[NodeId],
+    no_room: &[NodeId],
+) -> Result<(), ClusterError> {
     match rule.unmet(acked) {
-        Some((needed, achieved)) => Err(ClusterError::QuorumNotMet { needed, achieved }),
+        Some((needed, achieved)) => Err(rule_failure(rule, acked, no_room, needed, achieved)),
         None => Ok(()),
+    }
+}
+
+fn local_quorum_storage_error(error: s4_core::StorageError) -> ClusterError {
+    match ClusterError::from_storage(error) {
+        ClusterError::NoRoom(reason) => ClusterError::InsufficientCapacity(reason),
+        other => other,
+    }
+}
+
+fn rule_failure(
+    rule: &WriteRule,
+    acked: &[NodeId],
+    no_room: &[NodeId],
+    needed: u8,
+    achieved: u8,
+) -> ClusterError {
+    if rule.no_room_in_unmet(acked, no_room) {
+        ClusterError::InsufficientCapacity(
+            "a required replica refused physical disk admission".into(),
+        )
+    } else {
+        ClusterError::QuorumNotMet { needed, achieved }
     }
 }
 
@@ -3262,28 +3567,34 @@ fn refused_locally(node_id: NodeId, refusal: Refusal) -> ReplicaResult {
     }
 }
 
-/// Leaves `hint` for a remote replica whose own write or delete did not land.
+/// Leaves `hint` for a replica whose own write or delete did not land.
 ///
 /// Decided by the replica's own outcome, whenever it arrives: a replica that
 /// answers after the client already has its quorum is not behind, and one
 /// that fails or times out is, whether or not the quorum was met without it.
-/// An epoch mismatch is not hinted — delivery would meet the same check — and
-/// the local replica never gets here: its write goes on after the client's
-/// answer, and a failing local disk is not something a retry would fix.
+/// Fencing is not hinted. The local replica gets here only for typed NoRoom:
+/// space can be reclaimed later and delivery uses LocalReplica, without self-RPC.
 fn hint_if_failed(hints: &Arc<HintedHandoffManager>, outcome: &ReplicaResult, hint: HintEntry) {
-    if let ReplicaResult::Failure { node_id, .. } = outcome {
+    if let ReplicaResult::Failure { node_id, .. }
+    | ReplicaResult::NoRoom { node_id, .. }
+    | ReplicaResult::IndexPoisoned { node_id, .. } = outcome
+    {
         hints.store_in_background(*node_id, hint);
     }
 }
 
-/// Queue repair only for a missed multipart mutation, never for an admission refusal.
+/// Queue missed multipart work, including NoRoom, while fencing stays unhinted.
 /// Whether a multipart operation that missed its write rule answers
 /// `NoSuchUpload`: only when no replica took it and one has no such upload.
 /// Once a replica took it the upload exists, and the client is told to try
 /// again (503) rather than that it does not (404) — a completion may already
 /// have closed the upload on the replicas that took it.
 fn upload_not_found(acked: &[NodeId], results: &[MultipartReplicaResult]) -> bool {
-    acked.is_empty() && results.iter().any(MultipartReplicaResult::is_no_such_upload)
+    acked.is_empty()
+        && !results
+            .iter()
+            .any(|r| r.no_room_node().is_some() || r.poisoned_node().is_some())
+        && results.iter().any(MultipartReplicaResult::is_no_such_upload)
 }
 
 fn hint_multipart_if_failed(
@@ -3395,6 +3706,434 @@ async fn fanout_multipart_piece(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_admission_rule_uses_only_the_unmet_requirement() {
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let rule = WriteRule::quorum(&nodes, 2);
+        for (acks, refusals, expect_space) in [
+            (vec![nodes[0], nodes[1]], vec![nodes[2]], false),
+            (vec![nodes[0]], vec![nodes[1]], true),
+            (vec![], vec![nodes[0]], true),
+            (vec![nodes[0]], vec![], false),
+        ] {
+            let result = require_write_rule(&rule, &acks, &refusals);
+            if rule.met(&acks) {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    matches!(result, Err(ClusterError::InsufficientCapacity(_))),
+                    expect_space
+                );
+            }
+        }
+        let joint = WriteRule::all(vec![
+            crate::placement::WriteRequirement {
+                nodes: vec![NodeId(1), NodeId(2)],
+                count: 1,
+            },
+            crate::placement::WriteRequirement {
+                nodes: vec![NodeId(3), NodeId(4)],
+                count: 2,
+            },
+        ]);
+        assert!(matches!(
+            require_write_rule(&joint, &[NodeId(1), NodeId(3)], &[NodeId(2)]),
+            Err(ClusterError::QuorumNotMet { .. })
+        ));
+        assert!(matches!(
+            require_write_rule(&joint, &[NodeId(1), NodeId(3)], &[NodeId(4)]),
+            Err(ClusterError::InsufficientCapacity(_))
+        ));
+        let mixed = vec![
+            MultipartReplicaResult::NoRoom {
+                node_id: NodeId(1),
+                error: "space".into(),
+            },
+            MultipartReplicaResult::Failure {
+                node_id: NodeId(2),
+                error: "NoSuchUpload".into(),
+            },
+        ];
+        assert!(!upload_not_found(&[], &mixed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disk_admission_does_not_stop_collection_at_the_first_no_room() {
+        let (coordinator, _dir) = setup_single_node();
+        let handles = vec![
+            tokio::spawn(async {
+                ReplicaResult::Success {
+                    node_id: NodeId(1),
+                    etag: "ok".into(),
+                }
+            }),
+            tokio::spawn(async {
+                ReplicaResult::NoRoom {
+                    node_id: NodeId(2),
+                    error: "space".into(),
+                }
+            }),
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                ReplicaResult::Success {
+                    node_id: NodeId(3),
+                    etag: "ok".into(),
+                }
+            }),
+        ];
+        let rule = WriteRule::quorum(&[NodeId(1), NodeId(2), NodeId(3)], 2);
+        let results = coordinator.collect_quorum_results(handles, &rule).await.unwrap();
+        let acked: Vec<_> =
+            results.iter().filter(|r| r.is_success()).map(|r| r.node_id()).collect();
+        assert!(rule.met(&acked));
+    }
+
+    use crate::coordinator::test_pool::controlled_disk as disk_guard;
+
+    #[tokio::test]
+    async fn disk_admission_unary_and_streamed_rpc_refuse_without_poisoning_idempotency_and_retry_succeeds(
+    ) {
+        use crate::coordinator::test_pool::{at, TestPool, BUCKET};
+        let metrics = crate::test_metrics::TestMetrics::install();
+        let (guard, source) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29210, [None, None, Some(guard.clone())]).await;
+        let request = proto::WriteBlobRequest {
+            bucket: BUCKET.into(),
+            key: "retry".into(),
+            data: b"confirmed".to_vec(),
+            content_type: "text/plain".into(),
+            content_hash: compute_sha256(b"confirmed"),
+            operation_id: 123u128.to_be_bytes().to_vec(),
+            hlc: Some(at(10).to_proto()),
+            topology_epoch: pool.epoch(),
+            ..Default::default()
+        };
+        let response = pool.rpc_client.send_write(NodeId(3), request.clone()).await.unwrap();
+        assert!(
+            response.no_room
+                && !response.success
+                && !response.epoch_mismatch
+                && !response.stage_fenced
+                && !response.lease_fenced
+                && response.superseded_by.is_none()
+        );
+        let chunks = vec![
+            proto::WriteBlobChunk {
+                payload: Some(proto::write_blob_chunk::Payload::Header(
+                    proto::WriteBlobHeader {
+                        bucket: BUCKET.into(),
+                        key: "retry".into(),
+                        content_type: "text/plain".into(),
+                        total_size: 9,
+                        operation_id: request.operation_id.clone(),
+                        hlc: request.hlc.clone(),
+                        topology_epoch: pool.epoch(),
+                        ..Default::default()
+                    },
+                )),
+            },
+            proto::WriteBlobChunk {
+                payload: Some(proto::write_blob_chunk::Payload::Data(
+                    b"confirmed".to_vec(),
+                )),
+            },
+        ];
+        let response = pool
+            .rpc_client
+            .send_write_stream(NodeId(3), tokio_stream::iter(chunks))
+            .await
+            .unwrap();
+        assert!(response.no_room && !response.success && response.superseded_by.is_none());
+        assert_eq!(
+            metrics.value("s4_disk_write_refused_total", &[("path", "replica")]),
+            Some(2.0)
+        );
+        assert!(pool.storage(3).head_object(BUCKET, "retry").await.is_err());
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert!(pool.rpc_client.send_write(NodeId(3), request.clone()).await.unwrap().success);
+        source.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert!(pool.rpc_client.send_write(NodeId(3), request).await.unwrap().success);
+        assert_eq!(
+            pool.storage(3).get_object(BUCKET, "retry").await.unwrap().0,
+            b"confirmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_fresh_full_can_refuse_before_fanout_but_stale_is_unknown_and_reclaim_is_allowed(
+    ) {
+        use crate::coordinator::test_pool::{Replica, TestPool, BUCKET};
+        use s4_core::storage::disk_guard::DiskSpaceState;
+        let pool = TestPool::start(Replica::Up, Replica::Up, 29180).await;
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = pool.write_coordinator(dir.path());
+        for node in [NodeId(2), NodeId(3)] {
+            pool.gossip.set_disk_for_testing(node, DiskSpaceState::Full, Duration::ZERO);
+        }
+        assert!(matches!(
+            coordinator
+                .write(
+                    BUCKET,
+                    "early-full",
+                    b"untouched",
+                    "text/plain",
+                    &HashMap::new()
+                )
+                .await,
+            Err(ClusterError::InsufficientCapacity(_))
+        ));
+        for node in 1..=3 {
+            assert!(pool.storage(node).head_object(BUCKET, "early-full").await.is_err());
+            assert_eq!(coordinator.hints.pending(NodeId(node)).await, 0);
+        }
+        coordinator.delete(BUCKET, "early-full").await.unwrap();
+        // Hints may be scheduled asynchronously only for attempted operations.
+        for node in [NodeId(2), NodeId(3)] {
+            pool.gossip
+                .set_disk_for_testing(node, DiskSpaceState::Full, Duration::from_secs(61));
+        }
+        coordinator
+            .write(
+                BUCKET,
+                "stale-full",
+                b"confirmed",
+                "text/plain",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disk_admission_one_full_replica_keeps_hints_across_two_passes_and_releases_them_after_reclaim(
+    ) {
+        use crate::coordinator::test_pool::{TestPool, BUCKET};
+        let (guard, source) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29100, [None, None, Some(guard.clone())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = pool.write_coordinator(dir.path());
+        coordinator
+            .write(
+                BUCKET,
+                "disk-key",
+                b"confirmed",
+                "text/plain",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coordinator.hints.pending(NodeId(3)).await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved = coordinator.hints.hints_for(NodeId(3)).await;
+        let delivery = crate::hints::HintDelivery::new(
+            Arc::new(pool.read_coordinator()),
+            pool.rpc_client.clone(),
+            pool.gossip.clone(),
+            NodeId(1),
+            1,
+        )
+        .with_settle_time(Duration::ZERO);
+        for _ in 0..2 {
+            coordinator.hints.deliver(&delivery).await;
+            assert_eq!(coordinator.hints.hints_for(NodeId(3)).await, saved);
+        }
+        let restarted = Arc::new(HintedHandoffManager::new(
+            HintedHandoffConfig::new(dir.path()),
+            pool.rpc_client.clone(),
+        ));
+        assert_eq!(restarted.hints_for(NodeId(3)).await, saved);
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        restarted.deliver(&delivery).await;
+        assert_eq!(restarted.pending(NodeId(3)).await, 0);
+        assert_eq!(
+            pool.storage(3).get_object(BUCKET, "disk-key").await.unwrap().0,
+            b"confirmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_local_no_room_is_hinted_and_delivered_without_self_rpc() {
+        use crate::coordinator::test_pool::{TestPool, BUCKET};
+        let (guard, source) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29120, [Some(guard.clone()), None, None]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = pool.write_coordinator(dir.path());
+        coordinator
+            .write(
+                BUCKET,
+                "local-full",
+                b"confirmed remotely",
+                "text/plain",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coordinator.hints.pending(NodeId(1)).await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let local = crate::repair::reconcile::LocalReplica {
+            write: Arc::new(crate::replica::ReplicaWriteHandler::new(
+                pool.storage(1).clone(),
+                Arc::new(crate::IdempotencyTracker::new()),
+                1,
+            )),
+            read: Arc::new(crate::replica::ReplicaReadHandler::new(
+                pool.storage(1).clone(),
+                1,
+            )),
+        };
+        let delivery = crate::hints::HintDelivery::new(
+            Arc::new(pool.read_coordinator()),
+            pool.rpc_client.clone(),
+            pool.gossip.clone(),
+            NodeId(1),
+            1,
+        )
+        .with_local_replica(local)
+        .with_settle_time(Duration::ZERO);
+        coordinator.hints.deliver(&delivery).await;
+        assert!(coordinator.hints.pending(NodeId(1)).await > 0);
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        coordinator.hints.deliver(&delivery).await;
+        assert_eq!(coordinator.hints.pending(NodeId(1)).await, 0);
+        assert_eq!(
+            pool.storage(1).get_object(BUCKET, "local-full").await.unwrap().0,
+            b"confirmed remotely"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_reconcile_defers_and_does_not_confirm_a_full_receiver() {
+        use crate::coordinator::test_pool::{at, TestPool, BUCKET};
+        use crate::repair::reconcile::{KeyRef, Settled};
+        let (guard, source) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29130, [None, None, Some(guard.clone())]).await;
+        for node in 1..=2 {
+            pool.put(node, "repair-full", b"confirmed", at(10)).await;
+        }
+        assert!(matches!(
+            pool.reconciler()
+                .settle(
+                    KeyRef {
+                        bucket: BUCKET,
+                        key: "repair-full"
+                    },
+                    &[NodeId(1), NodeId(3)],
+                    Duration::MAX
+                )
+                .await,
+            Settled::DeferredNoRoom(_)
+        ));
+        assert!(pool.storage(3).head_object(BUCKET, "repair-full").await.is_err());
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert_eq!(
+            pool.reconciler()
+                .settle(
+                    KeyRef {
+                        bucket: BUCKET,
+                        key: "repair-full"
+                    },
+                    &[NodeId(1), NodeId(3)],
+                    Duration::MAX
+                )
+                .await,
+            Settled::InStep
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_read_repair_queues_hint_without_counting_failure_or_success() {
+        use crate::coordinator::test_pool::{at, TestPool, BUCKET};
+        use crate::repair::read_repair::{ReadRepairService, Repair, RepairTask};
+        let (guard, source) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29190, [None, None, Some(guard.clone())]).await;
+        for node in [1, 2] {
+            pool.put(node, "read-full", b"confirmed", at(10)).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = pool.write_coordinator(dir.path());
+        let worker = ReadRepairService::start_with_capacity(pool.rpc_client.clone(), 16)
+            .with_hinted_handoff(coordinator.hints.clone());
+        worker.submit(RepairTask {
+            target_node: NodeId(3),
+            bucket: BUCKET.into(),
+            key: "read-full".into(),
+            hlc: at(10),
+            topology_epoch: pool.epoch(),
+            repair: Repair::Copy {
+                data: b"confirmed".to_vec(),
+                etag: "confirmed".into(),
+                content_hash: compute_sha256(b"confirmed"),
+                content_type: "text/plain".into(),
+                metadata: HashMap::new(),
+                version_id: None,
+            },
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while coordinator.hints.pending(NodeId(3)).await == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(worker.repairs_completed(), 0);
+        assert_eq!(worker.repairs_failed(), 0);
+        assert!(pool.storage(3).head_object(BUCKET, "read-full").await.is_err());
+        source.0.store(12 * 1024 * 1024, std::sync::atomic::Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        let delivery = crate::hints::HintDelivery::new(
+            Arc::new(pool.read_coordinator()),
+            pool.rpc_client.clone(),
+            pool.gossip.clone(),
+            NodeId(1),
+            pool.epoch(),
+        )
+        .with_settle_time(Duration::ZERO);
+        coordinator.hints.deliver(&delivery).await;
+        assert_eq!(coordinator.hints.pending(NodeId(3)).await, 0);
+        assert_eq!(
+            pool.storage(3).get_object(BUCKET, "read-full").await.unwrap().0,
+            b"confirmed"
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_admission_two_full_replicas_return_capacity_error_but_delete_can_use_reclaim() {
+        use crate::coordinator::test_pool::{TestPool, BUCKET};
+        let (guard2, _) = disk_guard().await;
+        let (guard3, _) = disk_guard().await;
+        let pool = TestPool::start_with_guards(29110, [None, Some(guard2), Some(guard3)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = pool.write_coordinator(dir.path());
+        assert!(matches!(
+            coordinator
+                .write(
+                    BUCKET,
+                    "disk-key",
+                    b"partial",
+                    "text/plain",
+                    &HashMap::new()
+                )
+                .await,
+            Err(ClusterError::InsufficientCapacity(_))
+        ));
+        assert!(coordinator.delete(BUCKET, "disk-key").await.is_ok());
+    }
+
     use crate::config::PoolConfig;
     use crate::gossip::GossipHandle;
     use crate::hints::HintedHandoffConfig;

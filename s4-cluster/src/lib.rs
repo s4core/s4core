@@ -97,7 +97,9 @@ pub mod hlc {
 
 // Re-export key types for convenience.
 pub use capability::ClusterLimits;
-pub use capacity::{FilesystemCapacity, NodeCapacityProvider};
+pub use capacity::{
+    DiskGuardCapacity, FilesystemCapacity, NodeCapacityProvider, NodeCapacitySample,
+};
 pub use clock::hlc::{HlcTimestamp, HybridClock};
 pub use config::AntiEntropyConfig;
 pub use config::{ClusterConfig, PoolConfig};

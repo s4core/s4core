@@ -2486,6 +2486,18 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// Errors returned by the EC read path.
 #[derive(Debug, Error)]
 pub enum EcReadError {
+    /// A shard owner must recover its poisoned index before accepting writes.
+    #[error("EC waits for index recovery: {reason}")]
+    IndexPoisoned {
+        /// Diagnostic from the receiver's irreversible write latch.
+        reason: String,
+    },
+    /// A reachable node deferred a physical allocation; retry after reclaim.
+    #[error("EC waits for disk space: {reason}")]
+    NoRoom {
+        /// Diagnostic from the physical admission refusal.
+        reason: String,
+    },
     /// The object/version was quorum-confirmed absent.
     #[error("EC object not found: {bucket}/{key} version {version_id:?}")]
     NotFound {

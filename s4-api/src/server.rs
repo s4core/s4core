@@ -56,6 +56,11 @@ pub const DEFAULT_MAX_UPLOAD_SIZE: usize = 5 * 1024 * 1024 * 1024;
 /// Shared application state for all handlers.
 #[derive(Clone)]
 pub struct AppState {
+    /// Shared disk snapshot, read without taking the storage-engine lock.
+    pub disk_guard: Option<Arc<s4_core::storage::disk_guard::DiskGuard>>,
+    /// Whether the metadata index still takes writes, read without the
+    /// storage-engine lock: a poisoned index refuses mutations at once.
+    pub index_write_state: Arc<s4_core::storage::IndexWriteState>,
     /// Storage engine instance.
     pub storage: Arc<RwLock<BitcaskStorageEngine>>,
     /// IAM storage for user management.
@@ -145,6 +150,9 @@ impl AppState {
         max_upload_size: usize,
         data_dir: &std::path::Path,
     ) -> Self {
+        let disk_guard = storage.disk_guard().cloned();
+        let index_write_state = storage.index_write_state().clone();
+        metrics::counter!("s4_disk_write_refused_total", "path" => "client").increment(0);
         let storage_arc = Arc::new(RwLock::new(storage));
 
         // Initialize IAM components
@@ -173,6 +181,8 @@ impl AppState {
         );
 
         Self {
+            disk_guard,
+            index_write_state,
             storage: storage_arc,
             iam_storage,
             auth_service,
@@ -196,6 +206,12 @@ impl AppState {
             iam_status: None,
             iam_freshness: None,
         }
+    }
+
+    /// Inject a disk policy before starting handlers (also useful for controlled tests).
+    pub fn with_disk_guard(mut self, guard: Arc<s4_core::storage::disk_guard::DiskGuard>) -> Self {
+        self.disk_guard = Some(guard);
+        self
     }
 
     /// Signs and verifies admin JWTs with `secret` from now on.
@@ -1296,6 +1312,12 @@ pub fn create_router(state: AppState) -> Router {
         .route("/:bucket/*key", head(head_object_router))
         // POST routes to either CreateMultipartUpload or CompleteMultipartUpload
         .route("/:bucket/*key", post(post_object_router))
+        // After authentication, before any body is read: a poisoned index
+        // refuses every mutation with 503 and Retry-After.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::refuse_writes_of_a_poisoned_index,
+        ))
         // Add CORS middleware (before auth for preflight requests)
         .layer(cors)
         // Add IAM authentication middleware (verifies AWS Signature V4 and stores User)
@@ -1477,6 +1499,11 @@ pub fn create_router(state: AppState) -> Router {
             "/ec/test/transcode/job/:bucket/*key",
             get(handlers::admin_ec::test_transcode_job),
         )
+        // After authentication: a poisoned index refuses admin mutations too.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::middleware::refuse_admin_writes_of_a_poisoned_index,
+        ))
         // Add JWT authentication middleware
         .layer(middleware::from_fn_with_state(
             state.clone(),

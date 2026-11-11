@@ -41,6 +41,9 @@
 //! and delete markers — information that was previously lost during volume-only
 //! recovery.
 
+mod admission;
+pub use admission::ObjectLockOptions;
+
 use crate::error::StorageError;
 use crate::storage::engine::{
     is_force_physical_write, DeleteMarkerEntry, DeleteResult, KeyVersion, ListVersionsResult,
@@ -176,6 +179,11 @@ pub struct StorageStats {
 /// that version records, version lists, and current pointers are updated
 /// atomically. There are no crash windows between related writes.
 pub struct BitcaskStorageEngine {
+    /// Shared monitoring/admission policy, attached before services start.
+    disk_guard: Option<Arc<crate::storage::disk_guard::DiskGuard>>,
+    write_admission: crate::storage::write_admission::WriteAdmission,
+    data_write_classifier: Arc<dyn crate::storage::write_admission::DataWriteClassifier>,
+    mutation_locks: admission::MutationLocks,
     /// Directory for volume files
     volumes_dir: PathBuf,
     /// Path to the metadata database (stored for potential recovery operations)
@@ -247,11 +255,11 @@ impl BitcaskStorageEngine {
         let metadata_path = metadata_path.into();
 
         // Create volume writer
-        let volume_writer = VolumeWriter::new(&volumes_dir, max_volume_size).await?;
-        let volume_writer = Arc::new(RwLock::new(volume_writer));
-
-        // Create index database
         let index_db = Arc::new(IndexDb::open(&metadata_path, index_options)?);
+        let volume_writer = VolumeWriter::new(&volumes_dir, max_volume_size)
+            .await?
+            .with_index_state(index_db.write_state().clone());
+        let volume_writer = Arc::new(RwLock::new(volume_writer));
 
         // Create disk-backed deduplicator using the fjall dedup keyspace (per-PG scoped in Phase 6).
         // If the keyspace is empty (first startup after Phase 4 migration),
@@ -259,7 +267,8 @@ impl BitcaskStorageEngine {
         let deduplicator = Deduplicator::new(
             index_db.dedup_keyspace(),
             crate::storage::placement::PlacementGroupId::LOCAL,
-        );
+        )
+        .with_index(index_db.clone());
 
         // Phase 6: Migrate old-format dedup keys (32 bytes) to new PG-prefixed format (36 bytes).
         // The dedup data is always rebuildable from the objects keyspace.
@@ -269,10 +278,13 @@ impl BitcaskStorageEngine {
         }
 
         // Initialize metadata journal (Phase 5, PG-aware in Phase 6).
-        let journal = Arc::new(MetadataJournal::new(
-            index_db.journal_keyspace(),
-            crate::storage::placement::PlacementGroupId::LOCAL,
-        )?);
+        let journal = Arc::new(
+            MetadataJournal::new(
+                index_db.journal_keyspace(),
+                crate::storage::placement::PlacementGroupId::LOCAL,
+            )?
+            .with_index(index_db.clone()),
+        );
 
         // Auto-detect metadata loss and trigger recovery: no record at all —
         // no object, bucket marker or IAM record — while volume files exist
@@ -365,6 +377,13 @@ impl BitcaskStorageEngine {
             .store(dedup_rebuild_ms, Ordering::Relaxed);
 
         Ok(Self {
+            disk_guard: None,
+            write_admission: crate::storage::write_admission::WriteAdmission::default()
+                .with_index_state(index_db.write_state().clone()),
+            data_write_classifier: Arc::new(
+                crate::storage::write_admission::NamespaceWriteClassifier,
+            ),
+            mutation_locks: Default::default(),
             volumes_dir,
             metadata_path,
             volume_writer,
@@ -375,6 +394,29 @@ impl BitcaskStorageEngine {
             strict_sync,
             diagnostic_counters,
         })
+    }
+
+    /// Attach the shared guard without changing existing constructors. Actual
+    /// write paths acquire permits in the subsequent admission integration.
+    pub fn with_disk_guard(mut self, guard: Arc<crate::storage::disk_guard::DiskGuard>) -> Self {
+        self.disk_guard = Some(guard);
+        self
+    }
+
+    /// The same disk policy used by monitoring and the HTTP/cluster adapters.
+    pub fn disk_guard(&self) -> Option<&Arc<crate::storage::disk_guard::DiskGuard>> {
+        self.disk_guard.as_ref()
+    }
+
+    /// Whether the metadata index still takes writes; shared with the HTTP,
+    /// RPC and monitoring layers so each refuses mutations of a poisoned index.
+    pub fn index_write_state(&self) -> &Arc<crate::storage::index_health::IndexWriteState> {
+        self.index_db.write_state()
+    }
+
+    /// A reader of this engine's volumes that follows blobs compaction moved.
+    pub fn volume_reader(&self) -> VolumeReader {
+        VolumeReader::with_relocations(&self.volumes_dir, self.index_db.relocations().clone())
     }
 
     /// Constructs the full key (bucket/path) for storage.
@@ -1068,7 +1110,7 @@ impl BitcaskStorageEngine {
                 StorageError::InvalidData(format!("Failed to decode inline data: {}", e))
             })
         } else {
-            let reader = VolumeReader::new(&self.volumes_dir);
+            let reader = self.volume_reader();
             let (_header, _read_key, data) =
                 reader.read_blob(record.file_id, record.offset).await?;
             Ok(data)
@@ -1458,12 +1500,14 @@ impl BitcaskStorageEngine {
         };
         let value =
             bincode::serialize(&session).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.index_db
-            .batch_write(vec![BatchOp {
+        self.commit_mutation(
+            vec![BatchOp {
                 keyspace: KeyspaceId::MultipartSessions,
                 action: BatchAction::Put(upload_id.as_bytes().to_vec(), value),
-            }])
-            .await
+            }],
+            crate::storage::disk_guard::WriteKind::ClientData,
+        )
+        .await
     }
 
     /// Retrieves a multipart upload session.
@@ -1472,12 +1516,11 @@ impl BitcaskStorageEngine {
         upload_id: &str,
     ) -> Result<MultipartUploadSession, StorageError> {
         let ks = self.index_db.multipart_sessions_keyspace();
-        let value = ks
-            .get(upload_id.as_bytes())
-            .map_err(|e| StorageError::Database(e.to_string()))?
-            .ok_or_else(|| {
-                StorageError::InvalidData(format!("Upload session not found: {}", upload_id))
-            })?;
+        let value = ks.get(upload_id.as_bytes()).map_err(StorageError::from)?.ok_or_else(|| {
+            StorageError::MultipartUploadNotFound {
+                upload_id: upload_id.to_string(),
+            }
+        })?;
         bincode::deserialize(&value).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 
@@ -1496,12 +1539,14 @@ impl BitcaskStorageEngine {
         session.updated_at = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
         let value =
             bincode::serialize(&session).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.index_db
-            .batch_write(vec![BatchOp {
+        self.commit_mutation(
+            vec![BatchOp {
                 keyspace: KeyspaceId::MultipartSessions,
                 action: BatchAction::Put(upload_id.as_bytes().to_vec(), value),
-            }])
-            .await?;
+            }],
+            crate::storage::disk_guard::WriteKind::ClientData,
+        )
+        .await?;
         Ok(session)
     }
 
@@ -1518,12 +1563,14 @@ impl BitcaskStorageEngine {
         session.updated_at = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
         let value =
             bincode::serialize(&session).map_err(|e| StorageError::Serialization(e.to_string()))?;
-        self.index_db
-            .batch_write(vec![BatchOp {
+        self.commit_mutation(
+            vec![BatchOp {
                 keyspace: KeyspaceId::MultipartSessions,
                 action: BatchAction::Put(upload_id.as_bytes().to_vec(), value),
-            }])
-            .await?;
+            }],
+            crate::storage::disk_guard::WriteKind::Reclaim,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1541,6 +1588,18 @@ impl BitcaskStorageEngine {
         reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
         content_length: u64,
     ) -> Result<NativePartResult, StorageError> {
+        if self.write_admission.is_enabled() {
+            return self
+                .upload_part_streaming_optional(
+                    upload_id,
+                    part_number,
+                    reader,
+                    Some(content_length),
+                    u64::MAX,
+                )
+                .await;
+        }
+
         use sha2::Digest;
         const BUFFER_SIZE: usize = 1024 * 1024; // 1 MB
 
@@ -1660,7 +1719,7 @@ impl BitcaskStorageEngine {
                 Ok(Some(record))
             }
             Ok(None) => Ok(None),
-            Err(e) => Err(StorageError::Database(e.to_string())),
+            Err(e) => Err(StorageError::from(e)),
         }
     }
 
@@ -1673,8 +1732,7 @@ impl BitcaskStorageEngine {
         let prefix = format!("{}_", upload_id);
         let mut parts = Vec::new();
         for guard in ks.prefix(prefix.as_bytes()) {
-            let (_, value) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (_, value) = guard.into_inner().map_err(StorageError::from)?;
             let record: MultipartPartRecord = bincode::deserialize(&value)
                 .map_err(|e| StorageError::Serialization(e.to_string()))?;
             parts.push(record);
@@ -1700,8 +1758,7 @@ impl BitcaskStorageEngine {
         };
         let mut sessions = Vec::new();
         for guard in ks.range::<Vec<u8>, _>((start, std::ops::Bound::Unbounded)).take(limit) {
-            let (_, value) =
-                guard.into_inner().map_err(|e| StorageError::Database(e.to_string()))?;
+            let (_, value) = guard.into_inner().map_err(StorageError::from)?;
             sessions.push(
                 bincode::deserialize(&value)
                     .map_err(|e| StorageError::Serialization(e.to_string()))?,
@@ -1724,7 +1781,7 @@ impl BitcaskStorageEngine {
             ))
         })?;
         let location = self.resolve_blob_location(&record.blob_id)?;
-        let reader = VolumeReader::new(&self.volumes_dir);
+        let reader = self.volume_reader();
         let (_header, _key, data) = reader.read_blob(location.volume_id, location.offset).await?;
         let sha256: [u8; 32] = sha2::Sha256::digest(&data).into();
         if data.len() as u64 != record.size
@@ -1745,12 +1802,11 @@ impl BitcaskStorageEngine {
     /// multipart state corruption or an incomplete replica.
     fn get_existing_blob_ref(&self, blob_id: &BlobId) -> Result<BlobRefEntry, StorageError> {
         let ks = self.index_db.blob_refs_keyspace();
-        let value = ks
-            .get(blob_id.as_bytes())
-            .map_err(|e| StorageError::Database(e.to_string()))?
-            .ok_or_else(|| StorageError::BlobRefNotFound {
+        let value = ks.get(blob_id.as_bytes()).map_err(StorageError::from)?.ok_or_else(|| {
+            StorageError::BlobRefNotFound {
                 blob_id: blob_id.to_string(),
-            })?;
+            }
+        })?;
         bincode::deserialize(&value).map_err(|e| StorageError::Serialization(e.to_string()))
     }
 
@@ -1840,7 +1896,101 @@ impl BitcaskStorageEngine {
         content_type: &str,
         metadata: &HashMap<String, String>,
     ) -> Result<IndexRecord, StorageError> {
-        let total_size: u64 = selected_parts.iter().map(|p| p.size).sum();
+        self.complete_multipart_impl(
+            bucket,
+            key,
+            upload_id,
+            selected_parts,
+            s3_etag,
+            content_type,
+            metadata,
+            false,
+        )
+        .await
+    }
+
+    /// Replica completion shares the admission and session transaction used
+    /// by HTTP. Callers must not mark Completing before invoking it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_multipart_replica(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        selected_parts: &[MultipartPartRecord],
+        s3_etag: &str,
+        content_type: &str,
+        metadata: &HashMap<String, String>,
+    ) -> Result<IndexRecord, StorageError> {
+        self.complete_multipart_impl(
+            bucket,
+            key,
+            upload_id,
+            selected_parts,
+            s3_etag,
+            content_type,
+            metadata,
+            true,
+        )
+        .await
+    }
+
+    /// Single-node completion: validate and reserve the entire publication
+    /// before transitioning the session, then finish before HTTP headers.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_multipart_single(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        selected_parts: &[MultipartPartRecord],
+        s3_etag: &str,
+        content_type: &str,
+        metadata: &HashMap<String, String>,
+    ) -> Result<IndexRecord, StorageError> {
+        self.complete_multipart_impl(
+            bucket,
+            key,
+            upload_id,
+            selected_parts,
+            s3_etag,
+            content_type,
+            metadata,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_multipart_impl(
+        &self,
+        bucket: &str,
+        key: &str,
+        upload_id: &str,
+        selected_parts: &[MultipartPartRecord],
+        s3_etag: &str,
+        content_type: &str,
+        metadata: &HashMap<String, String>,
+        manage_session: bool,
+    ) -> Result<IndexRecord, StorageError> {
+        let _upload = if manage_session {
+            Some(self.upload_mutation_lock(upload_id).await)
+        } else {
+            None
+        };
+        let _object = if manage_session {
+            Some(self.object_mutation_lock(bucket, key).await)
+        } else {
+            None
+        };
+        let session = if manage_session {
+            Some(self.get_multipart_session(upload_id).await?)
+        } else {
+            None
+        };
+        let total_size = selected_parts.iter().try_fold(0u64, |sum, part| {
+            crate::storage::write_admission::add_bytes(sum, part.size)
+        })?;
         let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
 
         for selected in selected_parts {
@@ -1906,20 +2056,7 @@ impl BitcaskStorageEngine {
         let manifest_blob_id = BlobId::from_content_hash(manifest_hash);
         let manifest_blob_key = Self::make_manifest_blob_key(upload_id);
 
-        let (manifest_vol, manifest_off) = {
-            let mut writer = self.volume_writer.write().await;
-            let header = BlobHeader::new(
-                manifest_blob_key.len() as u32,
-                manifest_bytes.len() as u64,
-                crc32fast::hash(&manifest_bytes),
-            );
-            let (vol, off) =
-                writer.write_blob(&header, &manifest_blob_key, &manifest_bytes).await?;
-            if self.strict_sync {
-                writer.sync().await?;
-            }
-            (vol, off)
-        };
+        let (manifest_vol, manifest_off) = (0, 0);
 
         // Build IndexRecord with CompositeManifest layout
         use crate::types::composite::ObjectLayout;
@@ -1970,12 +2107,19 @@ impl BitcaskStorageEngine {
         // The last-writer-wins rule `put_object` applies: a completion that
         // does not outrank what the key holds — a tombstone included — is not
         // published. The upload ends as an abort would end it, so its parts do
-        // not stay staged; the manifest blob just written has no reference and
-        // goes with the next compaction.
+        // not stay staged. No manifest has been written at this point.
         let full_key = self.make_key(bucket, key);
         let existing = self.index_db.get(&full_key).await?;
         if let Some(existing) = existing.as_ref().filter(|existing| existing.keeps_over(&record)) {
-            self.abort_multipart_native(upload_id).await?;
+            if manage_session {
+                self.commit_mutation(
+                    self.abort_operations(upload_id)?,
+                    crate::storage::disk_guard::WriteKind::Reclaim,
+                )
+                .await?;
+            } else {
+                self.abort_multipart_native(upload_id).await?;
+            }
             return Ok(existing.clone());
         }
 
@@ -2047,15 +2191,134 @@ impl BitcaskStorageEngine {
             }
         }
 
-        self.index_db.batch_write(ops).await?;
-
-        Ok(record)
+        let mut start_ops = Vec::new();
+        let mut revert_ops = Vec::new();
+        if let Some(session) = session {
+            let mut completing = session.clone();
+            completing.state = MultipartUploadState::Completing;
+            completing.updated_at = now;
+            if session.state == MultipartUploadState::Open {
+                start_ops.push(BatchOp {
+                    keyspace: KeyspaceId::MultipartSessions,
+                    action: BatchAction::Put(
+                        upload_id.as_bytes().to_vec(),
+                        bincode::serialize(&completing)
+                            .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                    ),
+                });
+            }
+            let mut open = session;
+            open.state = MultipartUploadState::Open;
+            open.updated_at = now;
+            revert_ops.push(BatchOp {
+                keyspace: KeyspaceId::MultipartSessions,
+                action: BatchAction::Put(
+                    upload_id.as_bytes().to_vec(),
+                    bincode::serialize(&open)
+                        .map_err(|e| StorageError::Serialization(e.to_string()))?,
+                ),
+            });
+        }
+        let start_bytes = self.mutation_wal_bytes(&start_ops)?;
+        let revert_bytes = self.mutation_wal_bytes(&revert_ops)?;
+        let metadata_bytes = crate::storage::write_admission::add_bytes(
+            self.mutation_wal_bytes(&ops)?,
+            crate::storage::write_admission::add_bytes(start_bytes, revert_bytes)?,
+        )?;
+        let mut writer = self.volume_writer.write().await;
+        writer.prepare_write().await?;
+        let mut permit = self.write_admission.begin(
+            self.data_kind(bucket, key),
+            crate::storage::write_admission::blob_bytes(
+                &manifest_blob_key,
+                manifest_bytes.len() as u64,
+            )?,
+            metadata_bytes,
+        )?;
+        let mut start_permit = None;
+        let mut revert_permit = None;
+        if let Some(metadata) = &mut permit.metadata {
+            if start_bytes > 0 {
+                start_permit = Some(metadata.split(start_bytes)?);
+            }
+            if revert_bytes > 0 {
+                revert_permit = Some(metadata.split(revert_bytes)?);
+            }
+        }
+        let result = async {
+            if !start_ops.is_empty() {
+                self.index_db.batch_write_admitted(start_ops, start_permit.take()).await?;
+            }
+            let header = BlobHeader::new(
+                manifest_blob_key.len() as u32,
+                manifest_bytes.len() as u64,
+                crc32fast::hash(&manifest_bytes),
+            );
+            let (volume, offset) = writer
+                .write_blob_admitted(
+                    &header,
+                    &manifest_blob_key,
+                    &manifest_bytes,
+                    permit.volume.take(),
+                )
+                .await?;
+            if self.strict_sync {
+                writer.sync().await?;
+            }
+            record.file_id = volume;
+            record.offset = offset;
+            Self::patch_record_batch(&mut ops, &record)?;
+            for op in &mut ops {
+                if let BatchAction::AdjustBlobRef {
+                    location: Some(location),
+                    ..
+                } = &mut op.action
+                {
+                    *location = (volume, offset);
+                }
+            }
+            self.index_db.batch_write_admitted(ops, permit.metadata.take()).await?;
+            Ok::<_, StorageError>(record)
+        }
+        .await;
+        drop(writer);
+        if let Err(cause) = result {
+            if manage_session {
+                match self.get_multipart_session(upload_id).await {
+                    Ok(session) if session.state == MultipartUploadState::Completing => {
+                        if let Err(rollback) = self
+                            .index_db
+                            .batch_write_admitted(revert_ops, revert_permit.take())
+                            .await
+                        {
+                            return Err(StorageError::WriteRollbackFailed {
+                                cause: Box::new(cause),
+                                rollback: Box::new(rollback),
+                            });
+                        }
+                    }
+                    Ok(_) | Err(StorageError::MultipartUploadNotFound { .. }) => {}
+                    Err(rollback) => {
+                        return Err(StorageError::WriteRollbackFailed {
+                            cause: Box::new(cause),
+                            rollback: Box::new(rollback),
+                        })
+                    }
+                }
+            }
+            return Err(cause);
+        }
+        result
     }
 
     // -- Abort multipart (cleanup staged refs) --------------------------------
 
     /// Aborts a multipart upload: decrements all staged refs and cleans up metadata.
     pub async fn abort_multipart_native(&self, upload_id: &str) -> Result<(), StorageError> {
+        if self.write_admission.is_enabled() {
+            return self.abort_admitted(upload_id).await;
+        }
+
         let parts = self.list_multipart_parts(upload_id)?;
 
         let mut ops = vec![
@@ -2092,7 +2355,7 @@ impl BitcaskStorageEngine {
         let ks = self.index_db.blob_refs_keyspace();
         let ref_bytes = ks
             .get(manifest_blob_id.as_bytes())
-            .map_err(|e| StorageError::Database(e.to_string()))?
+            .map_err(StorageError::from)?
             .ok_or_else(|| StorageError::BlobRefNotFound {
                 blob_id: manifest_blob_id.to_string(),
             })?;
@@ -2100,7 +2363,7 @@ impl BitcaskStorageEngine {
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
 
         // Read manifest blob from volume
-        let reader = VolumeReader::new(&self.volumes_dir);
+        let reader = self.volume_reader();
         let (_header, _key, data) =
             reader.read_blob(blob_ref.location.volume_id, blob_ref.location.offset).await?;
 
@@ -2114,11 +2377,11 @@ impl BitcaskStorageEngine {
     /// Resolves a segment's BlobId to its physical disk location.
     pub fn resolve_blob_location(&self, blob_id: &BlobId) -> Result<BlobLocation, StorageError> {
         let ks = self.index_db.blob_refs_keyspace();
-        let ref_bytes = ks
-            .get(blob_id.as_bytes())
-            .map_err(|e| StorageError::Database(e.to_string()))?
-            .ok_or_else(|| StorageError::BlobRefNotFound {
-                blob_id: blob_id.to_string(),
+        let ref_bytes =
+            ks.get(blob_id.as_bytes()).map_err(StorageError::from)?.ok_or_else(|| {
+                StorageError::BlobRefNotFound {
+                    blob_id: blob_id.to_string(),
+                }
             })?;
         let blob_ref: BlobRefEntry = bincode::deserialize(&ref_bytes)
             .map_err(|e| StorageError::Serialization(e.to_string()))?;
@@ -2179,6 +2442,10 @@ fn erasure_coded_data_is_remote(key: &str) -> StorageError {
 
 #[async_trait::async_trait]
 impl StorageEngine for BitcaskStorageEngine {
+    fn data_write_kind(&self, bucket: &str, key: &str) -> crate::storage::disk_guard::WriteKind {
+        self.data_kind(bucket, key)
+    }
+
     async fn put_object(
         &self,
         bucket: &str,
@@ -2203,6 +2470,21 @@ impl StorageEngine for BitcaskStorageEngine {
         content_type: &str,
         metadata: &HashMap<String, String>,
     ) -> Result<PutOutcome, StorageError> {
+        if self.write_admission.is_enabled() {
+            return self
+                .put_admitted(
+                    bucket,
+                    key,
+                    data,
+                    content_type,
+                    metadata,
+                    VersioningStatus::Unversioned,
+                    ObjectLockOptions::default(),
+                )
+                .await
+                .map(|(outcome, _)| outcome);
+        }
+
         let full_key = self.make_key(bucket, key);
 
         // Write object data and get dedup batch op
@@ -2308,6 +2590,12 @@ impl StorageEngine for BitcaskStorageEngine {
     }
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), StorageError> {
+        let _mutation = if self.write_admission.is_enabled() {
+            Some(self.object_mutation_lock(bucket, key).await)
+        } else {
+            None
+        };
+
         let full_key = self.make_key(bucket, key);
 
         // ATOMIC BATCH: index delete + dedup unregister
@@ -2330,7 +2618,8 @@ impl StorageEngine for BitcaskStorageEngine {
             })?,
         );
 
-        self.index_db.batch_write(ops).await?;
+        self.commit_mutation(ops, crate::storage::disk_guard::WriteKind::Reclaim)
+            .await?;
 
         Ok(())
     }
@@ -2343,6 +2632,12 @@ impl StorageEngine for BitcaskStorageEngine {
         expected_hlc_logical: u32,
         expected_origin_node_id: u128,
     ) -> Result<bool, StorageError> {
+        let _mutation = if self.write_admission.is_enabled() {
+            Some(self.object_mutation_lock(bucket, key).await)
+        } else {
+            None
+        };
+
         let full_key = self.make_key(bucket, key);
         let Some(record) = self.index_db.get(&full_key).await? else {
             return Ok(false);
@@ -2369,7 +2664,8 @@ impl StorageEngine for BitcaskStorageEngine {
             })?,
         );
 
-        self.index_db.batch_write(ops).await?;
+        self.commit_mutation(ops, crate::storage::disk_guard::WriteKind::Reclaim)
+            .await?;
         Ok(true)
     }
 
@@ -2387,6 +2683,7 @@ impl StorageEngine for BitcaskStorageEngine {
                 reason: "a tombstone needs the HLC of its delete".to_string(),
             });
         }
+        let _mutation = self.object_mutation_lock(bucket, key).await;
         let full_key = self.make_key(bucket, key);
         let existing = self.index_db.get(&full_key).await?;
 
@@ -2419,7 +2716,8 @@ impl StorageEngine for BitcaskStorageEngine {
             })?,
         );
 
-        self.index_db.batch_write(ops).await?;
+        self.commit_mutation(ops, crate::storage::disk_guard::WriteKind::Reclaim)
+            .await?;
         Ok(true)
     }
 
@@ -2465,7 +2763,19 @@ impl StorageEngine for BitcaskStorageEngine {
             purged += 1;
         }
         if let Some(newest) = newest {
-            self.index_db.purge_tombstones(ops, newest).await?;
+            let bytes = if self.write_admission.is_enabled() {
+                self.index_db.purge_wal_upper_bound(&ops, newest)?
+            } else {
+                0
+            };
+            let mut permit = self.write_admission.begin(
+                crate::storage::disk_guard::WriteKind::Reclaim,
+                0,
+                bytes,
+            )?;
+            self.index_db
+                .purge_tombstones_admitted(ops, newest, permit.metadata.take())
+                .await?;
         }
         Ok(purged)
     }
@@ -2542,6 +2852,7 @@ impl StorageEngine for BitcaskStorageEngine {
             });
         };
 
+        let _mutation = self.object_mutation_lock(bucket, key).await;
         let full_key = self.make_key(bucket, key);
         let Some(record) = self.index_db.get(&full_key).await? else {
             return Ok(false);
@@ -2593,7 +2904,8 @@ impl StorageEngine for BitcaskStorageEngine {
             })?,
         );
 
-        self.index_db.batch_write(ops).await?;
+        self.commit_mutation(ops, crate::storage::disk_guard::WriteKind::Reclaim)
+            .await?;
         Ok(true)
     }
 
@@ -2606,6 +2918,7 @@ impl StorageEngine for BitcaskStorageEngine {
         expected_origin_node_id: u128,
         data: &[u8],
     ) -> Result<bool, StorageError> {
+        let _mutation = self.object_mutation_lock(bucket, key).await;
         let full_key = self.make_key(bucket, key);
         let Some(record) = self.index_db.get(&full_key).await? else {
             return Ok(false);
@@ -2635,42 +2948,12 @@ impl StorageEngine for BitcaskStorageEngine {
 
         let content_hash = Deduplicator::compute_hash(data);
 
-        // Reuse the blob when this content is already stored — the promoted
-        // object is very often a copy of something the node still holds, and a
-        // second physical copy would cost the space erasure coding just saved.
-        let (file_id, offset) = match self.deduplicator.check_existing(&content_hash)? {
-            Some((volume_id, offset)) if volume_id != DELETE_MARKER_FILE_ID => (volume_id, offset),
-            _ => {
-                let mut writer = self.volume_writer.write().await;
-                let written = writer
-                    .write_blob(
-                        &BlobHeader::new(
-                            full_key.len() as u32,
-                            data.len() as u64,
-                            crc32fast::hash(data),
-                        ),
-                        &full_key,
-                        data,
-                    )
-                    .await?;
-                if self.strict_sync {
-                    writer.sync().await?;
-                }
-                written
-            }
-        };
-
-        let mut restored = record.into_locally_stored(file_id, offset);
-        // The hash the index carried belonged to whatever layout the object had
-        // before it was encoded, and for a multipart object that is not the
-        // hash of its bytes. Both the dedup reference taken below and the
-        // checksum the read path verifies are about the blob just written, so
-        // both have to read the hash of exactly those bytes.
+        let mut restored = record.into_locally_stored(0, 0);
         restored.content_hash = content_hash;
 
         let (keyspace, stripped_key) = self.index_db.route_key_id(&full_key);
-        let ops = vec![
-            self.deduplicator.make_register_op(content_hash, file_id, offset),
+        let mut ops = vec![
+            self.deduplicator.make_register_op(content_hash, 0, 0),
             BatchOp {
                 keyspace,
                 action: BatchAction::Put(
@@ -2683,11 +2966,43 @@ impl StorageEngine for BitcaskStorageEngine {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 version_id: restored.version_id.clone(),
-                record: restored,
+                record: restored.clone(),
             })?,
         ];
 
-        self.index_db.batch_write(ops).await?;
+        let mut writer = self.volume_writer.write().await;
+        writer.prepare_write().await?;
+        let mut permit = self.write_admission.begin(
+            crate::storage::disk_guard::WriteKind::ClientData,
+            crate::storage::write_admission::blob_bytes(&full_key, data.len() as u64)?,
+            self.mutation_wal_bytes(&ops)?,
+        )?;
+        let (file_id, offset) = match self.deduplicator.check_existing(&content_hash)? {
+            Some((volume, offset)) if volume != DELETE_MARKER_FILE_ID => (volume, offset),
+            _ => {
+                let location = writer
+                    .write_blob_admitted(
+                        &BlobHeader::new(
+                            full_key.len() as u32,
+                            data.len() as u64,
+                            crc32fast::hash(data),
+                        ),
+                        &full_key,
+                        data,
+                        permit.volume.take(),
+                    )
+                    .await?;
+                if self.strict_sync {
+                    writer.sync().await?;
+                }
+                location
+            }
+        };
+        drop(writer);
+        restored.file_id = file_id;
+        restored.offset = offset;
+        Self::patch_record_batch(&mut ops, &restored)?;
+        self.index_db.batch_write_admitted(ops, permit.metadata.take()).await?;
         Ok(true)
     }
 
@@ -2704,6 +3019,7 @@ impl StorageEngine for BitcaskStorageEngine {
             });
         }
 
+        let _mutation = self.object_mutation_lock(bucket, key).await;
         let full_key = self.make_key(bucket, key);
         if let Some(existing) = self.index_db.get(&full_key).await? {
             // Whatever the index holds is at least as new as the manifest we
@@ -2734,7 +3050,8 @@ impl StorageEngine for BitcaskStorageEngine {
             })?,
         ];
 
-        self.index_db.batch_write(ops).await?;
+        self.commit_mutation(ops, crate::storage::disk_guard::WriteKind::Internal)
+            .await?;
         Ok(true)
     }
 
@@ -2788,6 +3105,20 @@ impl StorageEngine for BitcaskStorageEngine {
         metadata: &HashMap<String, String>,
         versioning_status: VersioningStatus,
     ) -> Result<(String, Option<String>), StorageError> {
+        if self.write_admission.is_enabled() {
+            return self
+                .put_object_with_lock_options(
+                    bucket,
+                    key,
+                    data,
+                    content_type,
+                    metadata,
+                    versioning_status,
+                    ObjectLockOptions::default(),
+                )
+                .await;
+        }
+
         match versioning_status {
             VersioningStatus::Unversioned => {
                 // Standard put - no versioning
@@ -2956,6 +3287,10 @@ impl StorageEngine for BitcaskStorageEngine {
         version_id: Option<&str>,
         versioning_status: VersioningStatus,
     ) -> Result<DeleteResult, StorageError> {
+        if self.write_admission.is_enabled() {
+            return self.delete_admitted(bucket, key, version_id, versioning_status).await;
+        }
+
         match (versioning_status, version_id) {
             (VersioningStatus::Unversioned, _) => {
                 // Standard delete - no versioning
@@ -3349,6 +3684,23 @@ impl StorageEngine for BitcaskStorageEngine {
         versioning_status: VersioningStatus,
         default_retention: Option<DefaultRetention>,
     ) -> Result<(String, Option<String>), StorageError> {
+        if self.write_admission.is_enabled() {
+            return self
+                .put_object_with_lock_options(
+                    bucket,
+                    key,
+                    data,
+                    content_type,
+                    metadata,
+                    versioning_status,
+                    ObjectLockOptions {
+                        default_retention,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+
         // If no default retention, use standard versioned put
         let Some(retention) = default_retention else {
             return self
@@ -3546,7 +3898,7 @@ impl StorageEngine for BitcaskStorageEngine {
                 },
                 journal_op,
             ];
-            self.index_db.batch_write(ops).await?;
+            self.commit_mutation(ops, self.data_kind(bucket, key)).await?;
             return Ok(());
         }
 
@@ -3593,7 +3945,7 @@ impl StorageEngine for BitcaskStorageEngine {
                 },
                 journal_op,
             ];
-            self.index_db.batch_write(ops).await?;
+            self.commit_mutation(ops, self.data_kind(bucket, key)).await?;
         } else {
             // Not current version — single write + journal
             let journal_op =
@@ -3612,7 +3964,7 @@ impl StorageEngine for BitcaskStorageEngine {
                 },
                 journal_op,
             ];
-            self.index_db.batch_write(ops).await?;
+            self.commit_mutation(ops, self.data_kind(bucket, key)).await?;
         }
 
         Ok(())
@@ -3628,6 +3980,20 @@ impl StorageEngine for BitcaskStorageEngine {
         metadata: &HashMap<String, String>,
         etag: &str,
     ) -> Result<crate::storage::engine::StreamingPutResult, StorageError> {
+        if self.write_admission.is_enabled() {
+            return self
+                .put_streaming_admitted(
+                    bucket,
+                    key,
+                    reader,
+                    content_length,
+                    content_type,
+                    metadata,
+                    etag,
+                )
+                .await;
+        }
+
         use sha2::{Digest, Sha256};
 
         let full_key = self.make_key(bucket, key);
@@ -3899,20 +4265,37 @@ struct SegmentSlice {
 ///
 /// Opens one file descriptor at a time, sequentially streaming each segment's
 /// data. Memory usage is O(buffer_size), not O(object_size).
+type OpeningSegment = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::io::Result<tokio::io::Take<tokio::fs::File>>> + Send>,
+>;
+
 struct CompositeObjectReader {
-    volumes_dir: PathBuf,
+    reader: Arc<crate::storage::VolumeReader>,
+    _lease: crate::storage::relocation::RelocationReadLease,
     slices: std::collections::VecDeque<SegmentSlice>,
     current: Option<tokio::io::Take<tokio::fs::File>>,
+    opening: Option<OpeningSegment>,
     remaining: u64,
 }
 
 impl CompositeObjectReader {
-    fn new(volumes_dir: PathBuf, slices: Vec<SegmentSlice>) -> Self {
-        let remaining: u64 = slices.iter().map(|s| s.data_len).sum();
+    fn new(
+        volumes_dir: PathBuf,
+        slices: Vec<SegmentSlice>,
+        table: Arc<crate::storage::relocation::RelocationTable>,
+        mut lease: crate::storage::relocation::RelocationReadLease,
+    ) -> Self {
+        let remaining = slices.iter().map(|s| s.data_len).sum();
+        lease.limit_to(slices.iter().map(|s| s.volume_id));
         Self {
-            volumes_dir,
+            reader: Arc::new(crate::storage::VolumeReader::with_relocations(
+                &volumes_dir,
+                table,
+            )),
+            _lease: lease,
             slices: slices.into(),
             current: None,
+            opening: None,
             remaining,
         }
     }
@@ -3926,7 +4309,6 @@ impl tokio::io::AsyncRead for CompositeObjectReader {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
         loop {
-            // Try reading from current segment
             if let Some(ref mut reader) = this.current {
                 let before = buf.filled().len();
                 match std::pin::Pin::new(reader).poll_read(cx, buf) {
@@ -3936,52 +4318,35 @@ impl tokio::io::AsyncRead for CompositeObjectReader {
                             this.remaining -= read as u64;
                             return std::task::Poll::Ready(Ok(()));
                         }
-                        // EOF on this segment — close and try next
                         this.current = None;
-                        continue;
                     }
                     other => return other,
                 }
+            } else if let Some(opening) = &mut this.opening {
+                match opening.as_mut().poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(result) => {
+                        this.opening = None;
+                        this.current = Some(result?);
+                    }
+                }
+            } else if let Some(slice) = this.slices.pop_front() {
+                let reader = this.reader.clone();
+                this.opening = Some(Box::pin(async move {
+                    let (_, body) = reader
+                        .open_blob_range_stream(
+                            slice.volume_id,
+                            slice.blob_offset,
+                            slice.data_start,
+                            slice.data_len,
+                        )
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    Ok(body)
+                }));
+            } else {
+                return std::task::Poll::Ready(Ok(()));
             }
-
-            // Open next segment
-            if let Some(slice) = this.slices.pop_front() {
-                let volume_path =
-                    this.volumes_dir.join(format!("volume_{:06}.dat", slice.volume_id));
-                // Use sync open (temp files are local, fast — same pattern as LazyPartsReader)
-                let std_file = match std::fs::File::open(&volume_path) {
-                    Ok(f) => f,
-                    Err(e) => return std::task::Poll::Ready(Err(e)),
-                };
-                let file = tokio::fs::File::from_std(std_file);
-
-                // Read blob header to find data start position
-                // We need to do this synchronously in poll_read context
-                use std::io::{Read, Seek};
-                let raw_file = file
-                    .try_into_std()
-                    .map_err(|_| std::io::Error::other("file conversion failed"))?;
-                let mut raw_file = raw_file;
-                raw_file.seek(std::io::SeekFrom::Start(slice.blob_offset))?;
-                let mut header_buf = [0u8; 1024];
-                let n = raw_file.read(&mut header_buf)?;
-                let header: BlobHeader = bincode::deserialize(&header_buf[..n]).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })?;
-                let header_size = bincode::serialized_size(&header).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })? as u64;
-                let data_start =
-                    slice.blob_offset + header_size + header.key_len as u64 + slice.data_start;
-                raw_file.seek(std::io::SeekFrom::Start(data_start))?;
-
-                let tokio_file = tokio::fs::File::from_std(raw_file);
-                this.current = Some(tokio::io::AsyncReadExt::take(tokio_file, slice.data_len));
-                continue;
-            }
-
-            // No more segments — EOF
-            return std::task::Poll::Ready(Ok(()));
         }
     }
 }
@@ -4171,7 +4536,7 @@ impl BitcaskStorageEngine {
         expected_hash: Option<[u8; 32]>,
         object_hasher: &mut sha2::Sha256,
     ) -> Result<(), StorageError> {
-        let reader = VolumeReader::new(&self.volumes_dir);
+        let reader = self.volume_reader();
         let (header, key, mut data_reader) = reader.open_blob_stream(volume_id, offset).await?;
 
         if let Some(expected_len) = expected_len {
@@ -4350,7 +4715,7 @@ impl BitcaskStorageEngine {
         }
 
         // Single-blob object: direct volume read
-        let reader = VolumeReader::new(&self.volumes_dir);
+        let reader = self.volume_reader();
 
         match options.range {
             Some((start, end)) => {
@@ -4402,6 +4767,7 @@ impl BitcaskStorageEngine {
     ) -> Result<crate::storage::engine::ObjectStream, StorageError> {
         use crate::types::composite::ObjectLayout;
 
+        let lease = self.index_db.relocations().read_lease();
         let total_size = record.size;
         let manifest_blob_id = match record.effective_layout() {
             ObjectLayout::CompositeManifest {
@@ -4469,7 +4835,12 @@ impl BitcaskStorageEngine {
             });
         }
 
-        let composite_reader = CompositeObjectReader::new(self.volumes_dir.clone(), slices);
+        let composite_reader = CompositeObjectReader::new(
+            self.volumes_dir.clone(),
+            slices,
+            self.index_db.relocations().clone(),
+            lease,
+        );
 
         let content_range = if options.range.is_some() {
             Some((range_start, range_end, total_size))

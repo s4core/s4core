@@ -209,6 +209,7 @@ impl ReplicaWriteHandler {
             request.repair_copy,
         ) {
             return Ok(proto::WriteBlobResponse {
+                no_room: false,
                 success: false,
                 error,
                 local_sequence: 0,
@@ -223,6 +224,7 @@ impl ReplicaWriteHandler {
         if let Some(error) = super::content_mismatch(request) {
             warn!(bucket = %request.bucket, key = %request.key, "refused a copy whose bytes do not match its SHA-256");
             return Ok(proto::WriteBlobResponse {
+                no_room: false,
                 success: false,
                 error,
                 local_sequence: 0,
@@ -247,6 +249,7 @@ impl ReplicaWriteHandler {
             Ok(admitted) => admitted,
             Err(refusal) => {
                 return Ok(proto::WriteBlobResponse {
+                    no_room: false,
                     success: false,
                     lease_fenced: matches!(refusal, Refusal::Fenced(_)),
                     error: refusal.to_string(),
@@ -281,6 +284,7 @@ impl ReplicaWriteHandler {
         {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate write, skipping");
             return Ok(proto::WriteBlobResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 local_sequence: 0,
@@ -377,7 +381,7 @@ impl ReplicaWriteHandler {
                 &metadata,
             )
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
         let superseded_by = match &outcome {
             PutOutcome::Stored { .. } => None,
             PutOutcome::Superseded { by } => Some(HlcTimestamp::of_record(by).to_proto()),
@@ -395,6 +399,7 @@ impl ReplicaWriteHandler {
         );
 
         Ok(proto::WriteBlobResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             local_sequence: 0,
@@ -429,6 +434,7 @@ impl ReplicaWriteHandler {
             request.repair_copy,
         ) {
             return Ok(proto::DeleteBlobResponse {
+                no_room: false,
                 success: false,
                 error,
                 local_sequence: 0,
@@ -455,6 +461,7 @@ impl ReplicaWriteHandler {
                 Ok(admitted) => admitted,
                 Err(refusal) => {
                     return Ok(proto::DeleteBlobResponse {
+                        no_room: false,
                         success: false,
                         lease_fenced: matches!(refusal, Refusal::Fenced(_)),
                         error: refusal.to_string(),
@@ -474,6 +481,7 @@ impl ReplicaWriteHandler {
         if self.idempotency.is_duplicate(operation_id, |_key| false) {
             debug!(operation_id = %uuid::Uuid::from_u128(operation_id), "duplicate delete, skipping");
             return Ok(proto::DeleteBlobResponse {
+                no_room: false,
                 success: true,
                 error: String::new(),
                 local_sequence: 0,
@@ -506,7 +514,7 @@ impl ReplicaWriteHandler {
                         expected.node_id,
                     )
                     .await
-                    .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                    .map_err(ClusterError::from_storage)?;
             }
             (None, Some(hlc))
                 if hlc.wall_time > 0
@@ -515,13 +523,13 @@ impl ReplicaWriteHandler {
                 superseded_by =
                     super::leave_tombstone(&*self.storage, &request.bucket, &request.key, hlc)
                         .await
-                        .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                        .map_err(ClusterError::from_storage)?;
             }
             (None, _) => {
                 self.storage
                     .delete_object(&request.bucket, &request.key)
                     .await
-                    .map_err(|e| ClusterError::Storage(e.to_string()))?;
+                    .map_err(ClusterError::from_storage)?;
             }
         }
 
@@ -537,6 +545,7 @@ impl ReplicaWriteHandler {
         );
 
         Ok(proto::DeleteBlobResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             local_sequence: 0,
@@ -571,6 +580,7 @@ impl ReplicaWriteHandler {
                 "epoch mismatch on replica detach"
             );
             return Ok(proto::DetachObjectDataResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -589,6 +599,7 @@ impl ReplicaWriteHandler {
             request.expected_source_hlc.as_ref().map(crate::hlc::HlcTimestamp::from_proto)
         else {
             return Ok(proto::DetachObjectDataResponse {
+                no_room: false,
                 success: false,
                 error: "detach requires expected_source_hlc".to_string(),
                 detached: false,
@@ -610,7 +621,7 @@ impl ReplicaWriteHandler {
                 },
             )
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
 
         if detached {
             self.idempotency.record(operation_id);
@@ -625,6 +636,7 @@ impl ReplicaWriteHandler {
         );
 
         Ok(proto::DetachObjectDataResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             detached,
@@ -657,6 +669,7 @@ impl ReplicaWriteHandler {
                 "epoch mismatch on replica attach"
             );
             return Ok(proto::AttachObjectDataResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -676,6 +689,7 @@ impl ReplicaWriteHandler {
             request.expected_source_hlc.as_ref().map(crate::hlc::HlcTimestamp::from_proto)
         else {
             return Ok(proto::AttachObjectDataResponse {
+                no_room: false,
                 success: false,
                 error: "attach requires expected_source_hlc".to_string(),
                 attached: false,
@@ -694,7 +708,7 @@ impl ReplicaWriteHandler {
                 &request.data,
             )
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
 
         if attached {
             self.idempotency.record(operation_id);
@@ -709,6 +723,7 @@ impl ReplicaWriteHandler {
         );
 
         Ok(proto::AttachObjectDataResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             attached,
@@ -740,6 +755,7 @@ impl ReplicaWriteHandler {
                 "epoch mismatch on replica namespace restore"
             );
             return Ok(proto::RestoreNamespaceEntryResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -759,7 +775,7 @@ impl ReplicaWriteHandler {
             .storage
             .restore_erasure_coded_entry(&request.bucket, &request.key, record)
             .await
-            .map_err(|e| ClusterError::Storage(e.to_string()))?;
+            .map_err(ClusterError::from_storage)?;
 
         debug!(
             bucket = %request.bucket,
@@ -769,6 +785,7 @@ impl ReplicaWriteHandler {
         );
 
         Ok(proto::RestoreNamespaceEntryResponse {
+            no_room: false,
             success: true,
             error: String::new(),
             restored,
@@ -783,6 +800,7 @@ impl ReplicaWriteHandler {
                 request_epoch, "epoch mismatch on replica write"
             );
             return Some(proto::WriteBlobResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",
@@ -805,6 +823,7 @@ impl ReplicaWriteHandler {
                 request_epoch, "epoch mismatch on replica delete"
             );
             return Some(proto::DeleteBlobResponse {
+                no_room: false,
                 success: false,
                 error: format!(
                     "epoch mismatch: local={}, request={}",

@@ -1151,16 +1151,34 @@ impl EcOperationsService {
         set_builder: ErasureSetBuilder,
         local_node_id: NodeId,
     ) -> Result<Self, ClusterError> {
+        let placement = crate::ec_placement::EcPlacementConfig::from_env()
+            .map_err(|error| ClusterError::Config(error.to_string()))?;
+        Self::open_with_placement_config(
+            metadata_path,
+            pool_name,
+            sets,
+            set_builder,
+            local_node_id,
+            placement,
+        )
+    }
+
+    /// Open using the placement settings already validated against disk admission.
+    pub fn open_with_placement_config(
+        metadata_path: &Path,
+        pool_name: impl Into<String>,
+        sets: ErasureSetRegistry,
+        set_builder: ErasureSetBuilder,
+        local_node_id: NodeId,
+        placement_config: crate::ec_placement::EcPlacementConfig,
+    ) -> Result<Self, ClusterError> {
         // Resolve the codec engine before anything else touches data: a node
         // that was explicitly told to use ISA-L and cannot must stop here, not
         // run slower than the operator believes it does. See decision EC2-004.
         crate::ec_codec::ensure_codec_engine_available()
             .map_err(|error| ClusterError::Config(error.to_string()))?;
 
-        let placement = Arc::new(
-            EcPlacementService::from_env(sets)
-                .map_err(|error| ClusterError::Config(error.to_string()))?,
-        );
+        let placement = Arc::new(EcPlacementService::new(sets, placement_config));
         let default_set = placement
             .sets()
             .default_set()
@@ -5377,6 +5395,14 @@ impl EcIntegrityWorkerRuntime {
                         );
                     }
                     Ok(None) => break,
+                    Err(EcRepairError::IndexPoisoned { reason }) => {
+                        tracing::debug!(%reason, "EC repair waits for index recovery");
+                        break;
+                    }
+                    Err(EcRepairError::NoRoom { reason }) => {
+                        tracing::debug!(%reason, "EC repair waits for disk space");
+                        break;
+                    }
                     Err(error) => {
                         tracing::warn!(error = %error, "EC repair worker attempt failed");
                         processed = processed.saturating_add(1);
@@ -8189,8 +8215,19 @@ async fn write_local_hidden_object(
         )
         .await
         .map(|_| ())
-        .map_err(|error| EcReadError::ShardIo {
-            reason: format!("local EC hidden object write failed: {error}"),
+        .map_err(|error| match error {
+            error if error.is_index_poisoned() => EcReadError::IndexPoisoned {
+                reason: error.to_string(),
+            },
+            error @ s4_core::StorageError::InsufficientSpace { .. } => {
+                metrics::counter!("s4_disk_write_refused_total", "path" => "replica").increment(1);
+                EcReadError::NoRoom {
+                    reason: error.to_string(),
+                }
+            }
+            other => EcReadError::ShardIo {
+                reason: format!("local EC hidden object write failed: {other}"),
+            },
         })
 }
 
@@ -8220,13 +8257,17 @@ async fn write_remote_hidden_object(
         repair_copy: false,
         iam_lease: None,
     };
-    let response =
-        rpc_client
-            .send_write(node_id, request)
-            .await
-            .map_err(|error| EcReadError::ShardIo {
-                reason: format!("remote EC hidden object write to {node_id} failed: {error}"),
-            })?;
+    let response = rpc_client.send_write(node_id, request).await.map_err(|error| match error {
+        s4_cluster::ClusterError::IndexPoisoned(reason) => EcReadError::IndexPoisoned { reason },
+        other => EcReadError::ShardIo {
+            reason: format!("remote EC hidden object write to {node_id} failed: {other}"),
+        },
+    })?;
+    if response.no_room {
+        return Err(EcReadError::NoRoom {
+            reason: response.error,
+        });
+    }
     if response.epoch_mismatch {
         return Err(EcReadError::Unavailable {
             reason: format!("remote EC hidden object write to {node_id} rejected topology epoch"),
@@ -8671,6 +8712,8 @@ fn user_metadata(
 
 fn cluster_read_to_ec_error(error: ClusterError) -> EcReadError {
     match error {
+        ClusterError::NoRoom(reason) => EcReadError::NoRoom { reason },
+        ClusterError::IndexPoisoned(reason) => EcReadError::IndexPoisoned { reason },
         ClusterError::ObjectNotFound { bucket, key } => EcReadError::NotFound {
             bucket,
             key,
@@ -8710,9 +8753,10 @@ fn map_ec_read_error(error: EcReadError) -> EcObjectReadError {
         EcReadError::InvalidRange { start, end, total } => {
             EcObjectReadError::InvalidRange { start, end, total }
         }
-        EcReadError::Unavailable { reason } | EcReadError::ShardIo { reason } => {
-            EcObjectReadError::Unavailable { reason }
-        }
+        EcReadError::NoRoom { reason }
+        | EcReadError::IndexPoisoned { reason }
+        | EcReadError::Unavailable { reason }
+        | EcReadError::ShardIo { reason } => EcObjectReadError::Unavailable { reason },
         // Taken by the read and HEAD of the runtime before it gets here; any
         // other caller retries, as for any read that met a moving object.
         superseded @ EcReadError::ReplicatedSmallSuperseded { .. } => {
@@ -8746,6 +8790,8 @@ fn ec_read_to_gc_error(error: EcReadError) -> EcGcError {
 
 fn ec_read_to_repair_error(error: EcReadError) -> EcRepairError {
     match error {
+        EcReadError::NoRoom { reason } => EcRepairError::NoRoom { reason },
+        EcReadError::IndexPoisoned { reason } => EcRepairError::IndexPoisoned { reason },
         EcReadError::NotFound {
             bucket,
             key,
@@ -13175,6 +13221,130 @@ fn seconds_to_nanos(seconds: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disk_admission_local_and_remote_hidden_shard_refusals_keep_the_no_room_type() {
+        use s4_cluster::{
+            gossip::{GossipHandle, NodeState},
+            identity::{Edition, NodeAddr, NodeCapacity, NodeMeta, NodeStatus},
+            rpc::{NodeRpcServer, RpcServerConfig},
+            IdempotencyTracker, ReplicaWriteHandler,
+        };
+        use s4_core::storage::{
+            capacity::{CapacityError, CapacitySource, DiskCapacity},
+            disk_guard::{DiskGuard, DiskGuardConfig},
+            BitcaskStorageEngine,
+        };
+        struct Full;
+        impl CapacitySource for Full {
+            fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+                Ok(DiskCapacity {
+                    total_bytes: 16 * 1024 * 1024,
+                    available_bytes: 512 * 1024,
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 1024 * 1024, Duration::from_secs(1)).unwrap(),
+                Arc::new(Full),
+            )
+            .unwrap(),
+        );
+        guard.refresh().await.unwrap();
+        let storage = Arc::new(
+            BitcaskStorageEngine::new(
+                dir.path().join("volumes"),
+                dir.path().join("metadata"),
+                1024 * 1024,
+                4096,
+                true,
+            )
+            .await
+            .unwrap()
+            .with_data_write_classifier(Arc::new(crate::disk_admission::EcWriteClassifier))
+            .with_write_admission(guard),
+        );
+        let write = EcHiddenObjectWrite {
+            node_id: NodeId(2),
+            key: "__s4_ec_v1/shards/test".into(),
+            data: b"repaired shard".to_vec(),
+            content_type: EC_SHARD_CONTENT_TYPE,
+            metadata: HashMap::new(),
+            hlc: HlcTimestamp::from_record(10, 0, 1),
+            operation_id: 42,
+        };
+        assert!(matches!(
+            write_local_hidden_object(storage.clone(), write.clone()).await,
+            Err(EcReadError::NoRoom { .. })
+        ));
+        let meta = NodeMeta {
+            node_id: NodeId(2),
+            node_name: "ec-full".into(),
+            pool_id: PoolId(1),
+            topology_epoch: 1,
+            protocol_version: s4_cluster::PROTOCOL_VERSION,
+            capacity: NodeCapacity::default(),
+            started_at: 0,
+            s4_version: "test".into(),
+            edition: Edition::Enterprise,
+            addr: NodeAddr {
+                grpc_addr: "127.0.0.1:29221".parse().unwrap(),
+                http_addr: "127.0.0.1:0".parse().unwrap(),
+                gossip_addr: "127.0.0.1:0".parse().unwrap(),
+            },
+        };
+        let server = NodeRpcServer::new(
+            NodeId(2),
+            Arc::new(meta.clone()),
+            Arc::new(GossipHandle::new_for_testing(HashMap::new())),
+        )
+        .with_replica_handler(Arc::new(ReplicaWriteHandler::new(
+            storage.clone(),
+            Arc::new(IdempotencyTracker::new()),
+            1,
+        )))
+        .start(RpcServerConfig {
+            bind_addr: meta.addr.grpc_addr,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = Arc::new(NodeClient::new(
+            Arc::new(GossipHandle::new_for_testing(HashMap::from([(
+                NodeId(2),
+                NodeState {
+                    meta,
+                    status: NodeStatus::Alive,
+                    last_seen: std::time::Instant::now(),
+                },
+            )]))),
+            s4_cluster::rpc::NodeClientConfig {
+                max_retries: 0,
+                ..Default::default()
+            },
+        ));
+        let result = write_remote_hidden_object(client.clone(), NodeId(1), 1, write.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(result, EcReadError::NoRoom { .. }));
+        assert!(matches!(
+            ec_read_to_repair_error(result),
+            EcRepairError::NoRoom { .. }
+        ));
+        assert!(storage.head_object(SYSTEM_BUCKET, &write.key).await.is_err());
+        storage.index_write_state().mark_poisoned();
+        let local = write_local_hidden_object(storage.clone(), write.clone()).await.unwrap_err();
+        assert!(matches!(local, EcReadError::IndexPoisoned { .. }));
+        let remote = write_remote_hidden_object(client, NodeId(1), 1, write).await.unwrap_err();
+        assert!(matches!(remote, EcReadError::IndexPoisoned { .. }));
+        assert!(matches!(
+            ec_read_to_repair_error(remote),
+            EcRepairError::IndexPoisoned { .. }
+        ));
+        server.shutdown().await.unwrap();
+    }
 
     /// A manifest read with no verdict asks again until it reaches one: a
     /// manifest written while a node of its set restarts settles after its

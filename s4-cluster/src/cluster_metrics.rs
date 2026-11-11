@@ -126,9 +126,9 @@ const REBALANCE_ERROR_REASONS: &[&str] = &[
 ];
 const QUORUM_OPERATIONS: &[&str] = &["write", "read", "head", "delete", "list", "multipart"];
 const QUORUM_ORIGINS: &[&str] = &["client", "system"];
-const REPAIR_OUTCOMES: &[&str] = &["ok", "failed"];
+const REPAIR_OUTCOMES: &[&str] = &["ok", "failed", "no_room"];
 const ANTI_ENTROPY_ROUND_OUTCOMES: &[&str] = &["complete", "incomplete", "skipped"];
-const ANTI_ENTROPY_REPAIR_OUTCOMES: &[&str] = &["ok", "failed", "ambiguous"];
+const ANTI_ENTROPY_REPAIR_OUTCOMES: &[&str] = &["ok", "failed", "ambiguous", "no_room"];
 const UNENFORCED_CONFIG_KINDS: &[&str] = &["versioning", "object_lock"];
 const IAM_AUTH_REFUSAL_REASONS: &[&str] = &["starting", "stale"];
 
@@ -539,18 +539,67 @@ pub const METRIC_CATALOG: &[CatalogEntry] = &[
                be removed once no user is left under it.",
     },
     CatalogEntry {
+        name: "s4_disk_work_deferred_total",
+        kind: MetricKind::Counter,
+        labels: &[closed("path", &["read_repair", "anti_entropy", "rebalance", "ec_repair"])],
+        scope: MetricScope::Node,
+        help: "Work deferred for physical disk space, without counting completion or storage failure.",
+    },
+    CatalogEntry {
+        name: "s4_disk_write_refused_total",
+        kind: MetricKind::Counter,
+        labels: &[closed("path", &["client", "replica", "hint", "compaction"])],
+        scope: MetricScope::Node,
+        help: "Final client refusals, actual replica admission refusals, local hint-log allocation refusals and volumes compaction skipped because its copies would not leave half the reserve free; bulk deletes count each refused key once.",
+    },
+    CatalogEntry {
+        name: "s4_storage_index_poisoned",
+        kind: MetricKind::Gauge,
+        labels: &[],
+        scope: MetricScope::Node,
+        help: "1 once the metadata index refuses every write after a failed journal write (disk full or I/O failure); only a restart clears it.",
+    },
+    CatalogEntry {
         name: "s4_node_disk_total_bytes",
         kind: MetricKind::Gauge,
         labels: &[],
-        scope: MetricScope::Cluster,
-        help: "Size of the filesystem under the data directory; 0 when it could not be measured.",
+        scope: MetricScope::Node,
+        help: "Last measured size of the data filesystem; 0 before the first successful measurement.",
     },
     CatalogEntry {
         name: "s4_node_disk_used_bytes",
         kind: MetricKind::Gauge,
         labels: &[],
-        scope: MetricScope::Cluster,
+        scope: MetricScope::Node,
         help: "Space in use on the filesystem under the data directory.",
+    },
+    CatalogEntry {
+        name: "s4_node_disk_state",
+        kind: MetricKind::Gauge,
+        labels: &[closed("state", &["ok", "warn", "full", "poisoned"])],
+        scope: MetricScope::Node,
+        help: "Exactly one disk state is 1; unknown capacity is distinguished by measurement_success.",
+    },
+    CatalogEntry {
+        name: "s4_node_disk_reserve_bytes",
+        kind: MetricKind::Gauge,
+        labels: &[],
+        scope: MetricScope::Node,
+        help: "Effective reserve in bytes, capped at half the measured filesystem; 0 before a successful measurement.",
+    },
+    CatalogEntry {
+        name: "s4_node_disk_measurement_success",
+        kind: MetricKind::Gauge,
+        labels: &[],
+        scope: MetricScope::Node,
+        help: "1 if the last disk measurement succeeded; 0 if unknown or the latest attempt failed.",
+    },
+    CatalogEntry {
+        name: "s4_node_disk_sample_timestamp_seconds",
+        kind: MetricKind::Gauge,
+        labels: &[],
+        scope: MetricScope::Node,
+        help: "Unix time of the last successful capacity sample, unchanged on failure; 0 before the first success.",
     },
     CatalogEntry {
         name: "s4_scrubber_blobs_scanned_total",
@@ -1015,14 +1064,6 @@ pub(crate) fn publish_membership(roster: &PoolRoster, members: &HashMap<NodeId, 
     }
 }
 
-/// Sets the size of the filesystem under the data directory and how much of it
-/// is in use, as this node last measured them for its peers. Zero is a
-/// measurement that failed.
-pub(crate) fn set_node_disk(total_bytes: u64, used_bytes: u64) {
-    metrics::gauge!("s4_node_disk_total_bytes").set(total_bytes as f64);
-    metrics::gauge!("s4_node_disk_used_bytes").set(used_bytes as f64);
-}
-
 // ---------------------------------------------------------------------------
 // Read repair and hinted handoff
 // ---------------------------------------------------------------------------
@@ -1127,6 +1168,8 @@ pub(crate) fn record_repair_frontier_lag(seconds: f64) {
 /// What settling one divergent key came to, as the `outcome` label names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyRepairOutcome {
+    /// Physical space must be reclaimed before retrying.
+    NoRoom,
     /// Every replica that answered is at the key's newest version.
     Ok,
     /// A replica was not brought to it, or did not answer.
@@ -1141,6 +1184,7 @@ pub(crate) fn record_anti_entropy_key(outcome: KeyRepairOutcome) {
         KeyRepairOutcome::Ok => "ok",
         KeyRepairOutcome::Failed => "failed",
         KeyRepairOutcome::Ambiguous => "ambiguous",
+        KeyRepairOutcome::NoRoom => "no_room",
     };
     metrics::counter!("s4_anti_entropy_divergent_keys_total").increment(1);
     metrics::counter!("s4_anti_entropy_repairs_total", "outcome" => label).increment(1);
@@ -1637,7 +1681,6 @@ mod tests {
         publish_membership(&roster, &HashMap::new());
         record_tombstones_purged(1);
         record_tombstones_active(2);
-        set_node_disk(100, 40);
         set_scrubber_scan_progress(0.5);
         record_scrubber_blobs_scanned(1);
         record_scrubber_corruption_found();

@@ -147,6 +147,28 @@ pub struct ClusterHealthStatus {
     /// Single-to-cluster obligations still awaiting every placement owner.
     #[serde(default)]
     pub migration_pending_records: u64,
+    /// Independently aged disk states of configured nodes; unknown stays null.
+    #[serde(default)]
+    pub disk: Vec<NodeDiskHealth>,
+}
+
+/// Disk information is separate from membership: a full node is still alive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NodeDiskHealth {
+    /// Configured node name.
+    pub node: String,
+    /// Last known state, null for unsupported/missing announcements.
+    pub state: Option<String>,
+    /// At least one successful physical measurement.
+    pub measured: bool,
+    /// Information too old or last measurement attempt failed.
+    pub stale: bool,
+    /// Physical user-data admission is enabled at the sender.
+    pub data_admission: bool,
+    /// Actual age of the original disk sample.
+    pub sample_age_ms: Option<u64>,
+    /// Age of disk information, not of arbitrary membership traffic.
+    pub announcement_age_ms: Option<u64>,
 }
 
 /// The IAM configuration of the live nodes of the pool compared, as this
@@ -591,7 +613,41 @@ impl ClusterAdminService for NodeClusterAdmin {
         if iam_config.as_ref().is_some_and(|config| !config.consistent) {
             status = HealthLevel::Critical;
         }
+        let disk: Vec<_> = self
+            .pool
+            .roster
+            .statuses(&members)
+            .map(|member| {
+                let report = crate::gossip::ClusterMembershipQuery::node_disk_state(
+                    self.gossip.as_ref(),
+                    member.node_id,
+                );
+                let millis =
+                    |age: std::time::Duration| u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+                NodeDiskHealth {
+                    node: member.name.to_string(),
+                    state: report.as_ref().map(|r| {
+                        if r.index_poisoned {
+                            "poisoned".to_string()
+                        } else {
+                            r.state.to_string()
+                        }
+                    }),
+                    measured: report.as_ref().is_some_and(|r| r.measured),
+                    stale: report.as_ref().is_none_or(|r| r.is_stale()),
+                    data_admission: report.as_ref().is_some_and(|r| r.data_admission),
+                    sample_age_ms: report.as_ref().and_then(|r| r.sample_age.map(millis)),
+                    announcement_age_ms: report.as_ref().map(|r| millis(r.announcement_age)),
+                }
+            })
+            .collect();
+        if status == HealthLevel::Healthy
+            && disk.iter().any(|r| matches!(r.state.as_deref(), Some("full" | "poisoned")))
+        {
+            status = HealthLevel::Degraded;
+        }
         Some(ClusterHealthStatus {
+            disk,
             status,
             nodes_total: total,
             nodes_alive: alive,

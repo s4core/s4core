@@ -203,6 +203,7 @@ struct MetaTail {
     iam_config: Option<IamConfigPrint>,
     /// Durable pool generations (protocol 9), separate from topology in use.
     pool_generation: Option<GenerationAnnouncement>,
+    disk: Option<DiskAnnouncement>,
 }
 
 /// The first part of [`MetaTail`] on the wire.
@@ -231,6 +232,107 @@ struct GenerationTail {
     pool_generation: Option<GenerationAnnouncement>,
 }
 
+/// Fifth tail, independent of NodeMeta's positional postcard schema.
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskTail {
+    version: u8,
+    disk: Option<DiskAnnouncement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct DiskAnnouncement {
+    state: s4_core::storage::disk_guard::DiskSpaceState,
+    measured: bool,
+    last_attempt_succeeded: bool,
+    stale: bool,
+    data_admission: bool,
+    sample_age_ms: Option<u64>,
+    fresh_for_ms: u64,
+    /// The node's metadata index refuses writes. Not part of the version-1
+    /// tail: a poisoned node sends version 2, whose [`DiskRefusalTail`]
+    /// carries it. A receiver that knows only version 1 ignores the whole
+    /// disk tail and treats the node's disk as unknown — so it never
+    /// answers `507` for it early, and the node's own refusal is a `503`.
+    #[serde(skip)]
+    index_poisoned: bool,
+}
+
+/// Follows a [`DiskTail`] of version 2: why the node refuses writes beside
+/// room. The wire state of a poisoned node is `full`; this tells why.
+#[derive(Debug, Serialize, Deserialize)]
+struct DiskRefusalTail {
+    index_poisoned: bool,
+}
+#[derive(Clone)]
+struct ReceivedDisk {
+    disk: DiskAnnouncement,
+    received: Instant,
+    generation: u64,
+    identity: Option<GossipIdentity>,
+}
+struct LocalDisk {
+    guard: Option<std::sync::Arc<s4_core::storage::disk_guard::DiskGuard>>,
+    index: Option<std::sync::Arc<s4_core::storage::IndexWriteState>>,
+    enabled: bool,
+    broadcast_interval: Duration,
+}
+impl Default for LocalDisk {
+    fn default() -> Self {
+        Self {
+            guard: None,
+            index: None,
+            enabled: false,
+            broadcast_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Saved disk information with its actual sample and announcement ages.
+#[derive(Debug, Clone)]
+pub struct NodeDiskReport {
+    /// Last measured state, retaining hysteresis.
+    pub state: s4_core::storage::disk_guard::DiskSpaceState,
+    /// At least one physical sample was measured.
+    pub measured: bool,
+    /// Last physical attempt succeeded.
+    pub last_attempt_succeeded: bool,
+    /// The sender's sample was already stale when announced.
+    pub stale: bool,
+    /// The sender applies physical admission to user data.
+    pub data_admission: bool,
+    /// The sender's metadata index refuses writes until it restarts: its
+    /// writes fail as unavailable, never for room.
+    pub index_poisoned: bool,
+    /// Age of the original sample, including time since announcement receipt.
+    pub sample_age: Option<Duration>,
+    /// Age of the disk announcement itself, independent of membership traffic.
+    pub announcement_age: Duration,
+    /// Two announcement intervals, with a minimum of two measurement intervals.
+    pub fresh_for: Duration,
+}
+impl NodeDiskReport {
+    /// Unknown, failed or aged disk information must not cause an early refusal.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+            || !self.measured
+            || !self.last_attempt_succeeded
+            || self.announcement_age > self.fresh_for
+            || self.sample_age.is_none_or(|age| age > self.fresh_for)
+    }
+
+    /// Whether the coordinator may safely use this announcement for an early refusal.
+    pub fn fresh_full(&self) -> bool {
+        !self.index_poisoned
+            && self.state == s4_core::storage::disk_guard::DiskSpaceState::Full
+            && self.measured
+            && self.last_attempt_succeeded
+            && !self.stale
+            && self.data_admission
+            && self.announcement_age <= self.fresh_for
+            && self.sample_age.is_some_and(|age| age <= self.fresh_for)
+    }
+}
+
 /// The bytes of a metadata broadcast: [`MetaBroadcast`], then [`MetaTail`].
 fn encode_meta(broadcast: &MetaBroadcast, tail: MetaTail) -> postcard::Result<Vec<u8>> {
     let mut data = postcard::to_allocvec(broadcast)?;
@@ -248,6 +350,16 @@ fn encode_meta(broadcast: &MetaBroadcast, tail: MetaTail) -> postcard::Result<Ve
     data.extend(postcard::to_allocvec(&GenerationTail {
         pool_generation: tail.pool_generation,
     })?);
+    let poisoned = tail.disk.is_some_and(|disk| disk.index_poisoned);
+    data.extend(postcard::to_allocvec(&DiskTail {
+        version: if poisoned { 2 } else { 1 },
+        disk: tail.disk,
+    })?);
+    if poisoned {
+        data.extend(postcard::to_allocvec(&DiskRefusalTail {
+            index_poisoned: true,
+        })?);
+    }
     Ok(data)
 }
 
@@ -305,7 +417,27 @@ fn decode_meta(data: &[u8]) -> postcard::Result<(MetaBroadcast, MetaTail)> {
     };
     if !rest.is_empty() {
         match postcard::take_from_bytes::<GenerationTail>(rest) {
-            Ok((generation, _)) => tail.pool_generation = generation.pool_generation,
+            Ok((generation, rest)) => {
+                tail.pool_generation = generation.pool_generation;
+                if !rest.is_empty() {
+                    match postcard::take_from_bytes::<DiskTail>(rest) {
+                        Ok((disk, _)) if disk.version == 1 => tail.disk = disk.disk,
+                        Ok((disk, rest)) if disk.version == 2 => {
+                            match postcard::take_from_bytes::<DiskRefusalTail>(rest) {
+                                Ok((refusal, _)) => {
+                                    tail.disk = disk.disk.map(|mut announced| {
+                                        announced.index_poisoned = refusal.index_poisoned;
+                                        announced
+                                    })
+                                }
+                                Err(error) => not_understood(error),
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => not_understood(error),
+                    }
+                }
+            }
             Err(e) => not_understood(e),
         }
     }
@@ -421,7 +553,7 @@ fn drain_runtime(runtime: &mut S4Runtime) -> RuntimeOutputs {
 // GossipService
 // ---------------------------------------------------------------------------
 
-/// This node's own storage capacity, as the gossip loop last measured it.
+/// This node's saved storage capacity, as last copied by the gossip loop.
 ///
 /// Kept beside the member map rather than in it, because the local node never
 /// appears there: membership is built from what other nodes announce, and a node
@@ -465,6 +597,8 @@ pub struct GossipHandle {
     members: std::sync::Arc<std::sync::RwLock<HashMap<NodeId, NodeState>>>,
     /// Identity of the node this handle belongs to.
     local_node_id: NodeId,
+    /// Shared source for immediate local placement reads, without a metadata tick.
+    capacity_provider: Option<std::sync::Arc<dyn crate::capacity::NodeCapacityProvider>>,
     /// This node's own capacity, refreshed by the gossip loop.
     local_capacity: std::sync::Arc<std::sync::RwLock<LocalCapacity>>,
     /// The pool whose membership the gossip loop reports.
@@ -492,6 +626,8 @@ pub struct GossipHandle {
     iam_config_local: IamConfigLocal,
     generation_peers: GenerationPeers,
     generation_local: GenerationLocal,
+    disk_local: std::sync::Arc<std::sync::RwLock<LocalDisk>>,
+    disk_peers: std::sync::Arc<std::sync::RwLock<HashMap<NodeId, ReceivedDisk>>>,
     /// Wakes the gossip loop to broadcast this node's metadata at once.
     announce: std::sync::Arc<tokio::sync::Notify>,
 }
@@ -908,6 +1044,7 @@ impl GossipHandle {
             // capacity question about the local id falls through to the map and
             // finds nothing, exactly as it would before the first measurement.
             local_node_id: NodeId(0),
+            capacity_provider: None,
             local_capacity: std::sync::Arc::new(std::sync::RwLock::new(LocalCapacity {
                 capacity: crate::identity::NodeCapacity::default(),
                 measured_at: Instant::now(),
@@ -925,7 +1062,120 @@ impl GossipHandle {
             iam_config_local: IamConfigLocal::default(),
             generation_peers: GenerationPeers::default(),
             generation_local: GenerationLocal::default(),
+            disk_local: std::sync::Arc::default(),
+            disk_peers: std::sync::Arc::default(),
             announce: std::sync::Arc::default(),
+        }
+    }
+
+    /// Attach the shared engine guard and announce transitions promptly.
+    pub fn set_disk_guard(
+        &self,
+        guard: std::sync::Arc<s4_core::storage::disk_guard::DiskGuard>,
+        enabled: bool,
+    ) {
+        let mut changes = guard.subscribe_state_changes();
+        {
+            let mut local = self.disk_local.write().unwrap_or_else(|e| e.into_inner());
+            local.guard = Some(guard);
+            local.enabled = enabled;
+        }
+        self.announce.notify_one();
+        let announce = self.announce.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                announce.notify_one();
+            }
+        });
+    }
+
+    /// Announce the node's index as poisoned as soon as it is: the disk is
+    /// then announced `full` with the reason, so that peers stop counting on
+    /// the node's writes without taking it for a node short of room.
+    pub fn set_index_write_state(&self, state: std::sync::Arc<s4_core::storage::IndexWriteState>) {
+        let mut changes = state.subscribe();
+        self.disk_local.write().unwrap_or_else(|e| e.into_inner()).index = Some(state);
+        self.announce.notify_one();
+        let announce = self.announce.clone();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                announce.notify_one();
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_disk_for_testing(
+        &self,
+        node: NodeId,
+        state: s4_core::storage::disk_guard::DiskSpaceState,
+        age: Duration,
+    ) {
+        let meta = self.get_node(&node).unwrap().meta;
+        self.record_disk(
+            node,
+            &meta,
+            Some(DiskAnnouncement {
+                state,
+                measured: true,
+                last_attempt_succeeded: true,
+                stale: false,
+                data_admission: true,
+                sample_age_ms: Some(u64::try_from(age.as_millis()).unwrap()),
+                fresh_for_ms: 60_000,
+                index_poisoned: false,
+            }),
+            None,
+        );
+    }
+
+    fn local_disk_announcement(&self) -> Option<DiskAnnouncement> {
+        let local = self.disk_local.read().unwrap_or_else(|e| e.into_inner());
+        let guard = local.guard.as_ref()?;
+        let sample = guard.snapshot();
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let index_poisoned = local.index.as_ref().is_some_and(|index| index.is_poisoned());
+        Some(DiskAnnouncement {
+            state: if index_poisoned {
+                s4_core::storage::disk_guard::DiskSpaceState::Full
+            } else {
+                sample.state
+            },
+            index_poisoned,
+            measured: sample.capacity.is_some(),
+            last_attempt_succeeded: sample.last_attempt_succeeded,
+            stale: sample.stale(),
+            data_admission: local.enabled,
+            sample_age_ms: sample.sample_age.map(millis),
+            fresh_for_ms: millis(
+                local.broadcast_interval.max(sample.config.check_interval()).saturating_mul(2),
+            ),
+        })
+    }
+
+    fn record_disk(
+        &self,
+        node: NodeId,
+        meta: &NodeMeta,
+        disk: Option<DiskAnnouncement>,
+        identity: Option<GossipIdentity>,
+    ) {
+        let mut peers = self.disk_peers.write().unwrap_or_else(|e| e.into_inner());
+        match disk {
+            Some(disk) => {
+                peers.insert(
+                    node,
+                    ReceivedDisk {
+                        disk,
+                        received: Instant::now(),
+                        generation: meta.started_at,
+                        identity,
+                    },
+                );
+            }
+            None => {
+                peers.remove(&node);
+            }
         }
     }
 
@@ -988,6 +1238,11 @@ pub trait ClusterMembershipQuery: Send + Sync + 'static {
         None
     }
 
+    /// Last disk announcement. Missing, unsupported and malformed tails are unknown.
+    fn node_disk_state(&self, _node_id: NodeId) -> Option<NodeDiskReport> {
+        None
+    }
+
     /// How this view currently sees one node, or `None` when it has no entry
     /// for it.
     ///
@@ -1007,10 +1262,10 @@ pub trait ClusterMembershipQuery: Send + Sync + 'static {
 
 /// One node's reported storage capacity, with the age of the report.
 ///
-/// The age is measured from the last time this node heard from that one, which
+/// For peers, age is measured from the last time this node heard from that one, which
 /// bounds — from our side — how stale the numbers can be. It is not the moment
 /// the remote node measured its filesystem, and it cannot be: only the sender
-/// knows that, and it does not broadcast it.
+/// knows that, and it does not broadcast it. Local reports use the source sample time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeCapacityReport {
     /// Capacity figures as the node broadcast them.
@@ -1063,8 +1318,42 @@ impl ClusterMembershipQuery for GossipHandle {
             .collect()
     }
 
+    fn node_disk_state(&self, node_id: NodeId) -> Option<NodeDiskReport> {
+        let (disk, announcement_age) = if node_id == self.local_node_id {
+            (self.local_disk_announcement()?, Duration::ZERO)
+        } else {
+            let report =
+                self.disk_peers.read().unwrap_or_else(|e| e.into_inner()).get(&node_id)?.clone();
+            let member = self.get_node(&node_id)?;
+            if member.meta.started_at != report.generation || member.meta.protocol_version == 0 {
+                return None;
+            }
+            (report.disk, report.received.elapsed())
+        };
+        Some(NodeDiskReport {
+            state: disk.state,
+            measured: disk.measured,
+            last_attempt_succeeded: disk.last_attempt_succeeded,
+            stale: disk.stale,
+            data_admission: disk.data_admission,
+            index_poisoned: disk.index_poisoned,
+            sample_age: disk
+                .sample_age_ms
+                .map(|age| Duration::from_millis(age).saturating_add(announcement_age)),
+            announcement_age,
+            fresh_for: Duration::from_millis(disk.fresh_for_ms),
+        })
+    }
+
     fn node_capacity(&self, node_id: NodeId) -> Option<NodeCapacityReport> {
         if node_id == self.local_node_id {
+            if let Some(provider) = &self.capacity_provider {
+                let sample = provider.sample();
+                return Some(NodeCapacityReport {
+                    capacity: sample.capacity,
+                    age: sample.measured_at.map_or(Duration::MAX, |time| time.elapsed()),
+                });
+            }
             let local = self.local_capacity.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             return Some(NodeCapacityReport {
                 capacity: local.capacity.clone(),
@@ -1270,6 +1559,7 @@ impl GossipService {
             local_pool_id: local_meta.pool_id,
             members: members.clone(),
             local_node_id: local_identity.node_id,
+            capacity_provider: capacity.clone(),
             local_capacity: local_capacity.clone(),
             roster: roster.clone(),
             adopted_peers: adopted_peers.clone(),
@@ -1284,9 +1574,13 @@ impl GossipService {
             iam_config_local: iam_config_local.clone(),
             generation_peers: generation_peers.clone(),
             generation_local: generation_local.clone(),
+            disk_local: std::sync::Arc::default(),
+            disk_peers: std::sync::Arc::default(),
             announce: announce.clone(),
         };
 
+        handle.disk_local.write().unwrap_or_else(|e| e.into_inner()).broadcast_interval =
+            gossip_config.meta_broadcast_interval;
         tokio::spawn(run_loop(
             handle.clone(),
             socket,
@@ -1410,7 +1704,12 @@ async fn run_loop(
     // a node that announced zeros and only corrected itself on the first tick
     // would spend that window looking unmeasured to every peer.
     refresh_local_capacity(capacity.as_deref(), &mut local_meta, &local_capacity);
-    broadcast_local_meta(&foca, &local_meta, adoption.tail(), &mut meta_version);
+    broadcast_local_meta(
+        &foca,
+        &local_meta,
+        adoption.tail(peer_view.local_disk_announcement()),
+        &mut meta_version,
+    );
 
     loop {
         tokio::select! {
@@ -1439,7 +1738,7 @@ async fn run_loop(
                         )
                         .await
                         {
-                            broadcast_local_meta(&foca, &local_meta, adoption.tail(), &mut meta_version);
+                            broadcast_local_meta(&foca, &local_meta, adoption.tail(peer_view.local_disk_announcement()), &mut meta_version);
                         }
                     }
                     Err(e) => {
@@ -1471,7 +1770,7 @@ async fn run_loop(
                 )
                 .await
                 {
-                    broadcast_local_meta(&foca, &local_meta, adoption.tail(), &mut meta_version);
+                    broadcast_local_meta(&foca, &local_meta, adoption.tail(peer_view.local_disk_announcement()), &mut meta_version);
                 }
             }
 
@@ -1489,6 +1788,7 @@ async fn run_loop(
                     record_iam_config(&adoption.iam_config_peers, node_id, tail.iam_config);
                     record_generation(&adoption.generation_peers, node_id, tail.pool_generation);
                 }
+                peer_view.record_disk(node_id, &meta, tail.disk, identities.get(&node_id).cloned());
                 update_member_meta(&members, &roster, &local_identity, node_id, meta);
                 peer_view.publish_peer_changes(Some(&identities));
             }
@@ -1498,7 +1798,7 @@ async fn run_loop(
                 if let Some(generation) = *adoption.generation_local.read().unwrap_or_else(|p| p.into_inner()) {
                     local_meta.topology_epoch = generation.current.epoch;
                 }
-                broadcast_local_meta(&foca, &local_meta, adoption.tail(), &mut meta_version);
+                broadcast_local_meta(&foca, &local_meta, adoption.tail(peer_view.local_disk_announcement()), &mut meta_version);
             }
 
             // --- Periodic local metadata broadcast ---
@@ -1508,7 +1808,7 @@ async fn run_loop(
                 // changes size; re-measuring there would spend syscalls to learn
                 // the same number.
                 refresh_local_capacity(capacity.as_deref(), &mut local_meta, &local_capacity);
-                broadcast_local_meta(&foca, &local_meta, adoption.tail(), &mut meta_version);
+                broadcast_local_meta(&foca, &local_meta, adoption.tail(peer_view.local_disk_announcement()), &mut meta_version);
             }
 
             // --- Re-announce to the seeds this node does not see alive ---
@@ -1609,7 +1909,7 @@ async fn announce_to_seeds(
     }
 }
 
-/// Re-measure this node's storage and put the result where both the cluster and
+/// Copy this node's saved storage sample where both the cluster and
 /// the local reader will see it.
 ///
 /// Two destinations, because they answer different questions: `meta` is what
@@ -1629,14 +1929,13 @@ fn refresh_local_capacity(
         return;
     };
 
-    let measured = provider.measure();
-    cluster_metrics::set_node_disk(measured.total_bytes, measured.used_bytes);
-    meta.capacity = measured.clone();
+    let sample = provider.sample();
+    meta.capacity = sample.capacity.clone();
     let mut local = local_capacity.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    *local = LocalCapacity {
-        capacity: measured,
-        measured_at: Instant::now(),
-    };
+    local.capacity = sample.capacity;
+    if let Some(time) = sample.measured_at {
+        local.measured_at = time;
+    }
 }
 
 /// What the gossip loop keeps of the tail of the metadata: of adoption, the
@@ -1660,8 +1959,9 @@ struct LocalAdoption {
 
 impl LocalAdoption {
     /// The tail of this node's next metadata broadcast.
-    fn tail(&self) -> MetaTail {
+    fn tail(&self, disk: Option<DiskAnnouncement>) -> MetaTail {
         MetaTail {
+            disk,
             pool_generation: *self.generation_local.read().unwrap_or_else(|p| p.into_inner()),
             bucket_configs_adopted: self.local.load(std::sync::atomic::Ordering::Acquire),
             bucket_metadata_placement: *self
@@ -1943,6 +2243,15 @@ async fn handle_notification(
             let node_id = identity.node_id;
             info!(%node_id, addr = %identity.gossip_addr, "node joined cluster");
             let new_run = identities.get(&node_id) != Some(&identity);
+            if new_run {
+                let mut disks = peer_view.disk_peers.write().unwrap_or_else(|e| e.into_inner());
+                if disks.get(&node_id).is_some_and(|report| {
+                    report.identity.as_ref() != Some(&identity)
+                        && report.generation < identity.incarnation
+                }) {
+                    disks.remove(&node_id);
+                }
+            }
             identities.insert(node_id, identity.clone());
             let (announced_meta, first_sighting) =
                 note_member_present(members, &identity, NodeStatus::Alive);
@@ -2159,6 +2468,218 @@ fn update_member_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn full_disk_announcement() -> DiskAnnouncement {
+        DiskAnnouncement {
+            state: s4_core::storage::disk_guard::DiskSpaceState::Full,
+            measured: true,
+            last_attempt_succeeded: true,
+            stale: false,
+            data_admission: true,
+            sample_age_ms: Some(10),
+            fresh_for_ms: 1000,
+            index_poisoned: false,
+        }
+    }
+    #[test]
+    fn a_poisoned_node_is_announced_full_with_its_reason_and_never_as_short_of_room() {
+        let broadcast = MetaBroadcast {
+            node_id: NodeId(2),
+            meta: test_meta(NodeId(2), 31002),
+            version: 3,
+        };
+        let mut poisoned = full_disk_announcement();
+        poisoned.index_poisoned = true;
+        let tail = MetaTail {
+            disk: Some(poisoned),
+            ..MetaTail::default()
+        };
+        let data = encode_meta(&broadcast, tail).unwrap();
+        let (_, decoded) = decode_meta(&data).unwrap();
+        assert_eq!(decoded.disk, Some(poisoned), "the reason survives the wire");
+
+        // A receiver that knows only version 1 of the disk tail ignores it:
+        // the disk is unknown there, so it never answers 507 early.
+        let (_, rest) = postcard::take_from_bytes::<MetaBroadcast>(&data).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<AdoptionTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<PlacementTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<IamTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<GenerationTail>(rest).unwrap();
+        let (disk, _) = postcard::take_from_bytes::<DiskTail>(rest).unwrap();
+        assert_eq!(disk.version, 2);
+
+        // A healthy node still sends version 1, which earlier receivers read.
+        let healthy = encode_meta(
+            &broadcast,
+            MetaTail {
+                disk: Some(full_disk_announcement()),
+                ..MetaTail::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            decode_meta(&healthy).unwrap().1.disk,
+            Some(full_disk_announcement())
+        );
+
+        // Recorded, the poisoned node is no early-507 candidate.
+        let mut meta = test_meta(NodeId(2), 31002);
+        meta.started_at = 7;
+        let handle = GossipHandle::new_for_testing(HashMap::from([(
+            NodeId(2),
+            NodeState {
+                meta: meta.clone(),
+                status: NodeStatus::Alive,
+                last_seen: Instant::now(),
+            },
+        )]));
+        handle.record_disk(NodeId(2), &meta, Some(poisoned), None);
+        let report = handle.node_disk_state(NodeId(2)).unwrap();
+        assert!(report.index_poisoned);
+        assert!(!report.fresh_full());
+        handle.record_disk(NodeId(2), &meta, Some(full_disk_announcement()), None);
+        assert!(handle.node_disk_state(NodeId(2)).unwrap().fresh_full());
+    }
+
+    #[test]
+    fn disk_admission_tail_preserves_the_four_old_parts_and_corruption_means_unknown() {
+        let broadcast = MetaBroadcast {
+            node_id: NodeId(2),
+            meta: test_meta(NodeId(2), 31000),
+            version: 3,
+        };
+        let mut legacy = postcard::to_allocvec(&broadcast).unwrap();
+        legacy.extend(
+            postcard::to_allocvec(&AdoptionTail {
+                bucket_configs_adopted: true,
+            })
+            .unwrap(),
+        );
+        legacy.extend(
+            postcard::to_allocvec(&PlacementTail {
+                bucket_metadata_placement: None,
+            })
+            .unwrap(),
+        );
+        legacy.extend(
+            postcard::to_allocvec(&IamTail {
+                iam: None,
+                iam_adopted: true,
+                iam_config: None,
+            })
+            .unwrap(),
+        );
+        legacy.extend(
+            postcard::to_allocvec(&GenerationTail {
+                pool_generation: None,
+            })
+            .unwrap(),
+        );
+        assert!(decode_meta(&legacy).unwrap().1.disk.is_none());
+        let mut extended = legacy.clone();
+        extended.extend(
+            postcard::to_allocvec(&DiskTail {
+                version: 1,
+                disk: Some(full_disk_announcement()),
+            })
+            .unwrap(),
+        );
+        // A protocol-9 relay consumes only the original four tails and keeps
+        // the broadcast's opaque bytes intact for its recipients.
+        let (_, rest) = postcard::take_from_bytes::<MetaBroadcast>(&extended).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<AdoptionTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<PlacementTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<IamTail>(rest).unwrap();
+        let (_, rest) = postcard::take_from_bytes::<GenerationTail>(rest).unwrap();
+        assert!(!rest.is_empty());
+        assert_eq!(
+            decode_meta(&extended).unwrap().1.disk,
+            Some(full_disk_announcement())
+        );
+        legacy.extend([255, 255, 255]);
+        let (_, decoded) = decode_meta(&legacy).unwrap();
+        assert!(decoded.disk.is_none() && decoded.bucket_configs_adopted && decoded.iam_adopted);
+    }
+
+    #[test]
+    fn disk_admission_age_is_independent_of_other_gossip_and_restarted_metadata_is_unknown() {
+        let mut meta = test_meta(NodeId(2), 31001);
+        meta.started_at = 100;
+        let handle = GossipHandle::new_for_testing(HashMap::from([(
+            NodeId(2),
+            NodeState {
+                meta: meta.clone(),
+                status: NodeStatus::Alive,
+                last_seen: Instant::now(),
+            },
+        )]));
+        assert!(handle.node_disk_state(NodeId(2)).is_none());
+        handle.record_disk(NodeId(2), &meta, Some(full_disk_announcement()), None);
+        assert!(handle.node_disk_state(NodeId(2)).unwrap().fresh_full());
+        handle.disk_peers.write().unwrap().get_mut(&NodeId(2)).unwrap().received =
+            Instant::now() - Duration::from_secs(5);
+        assert!(handle.node_disk_state(NodeId(2)).unwrap().is_stale());
+        assert!(!handle.node_disk_state(NodeId(2)).unwrap().fresh_full());
+        meta.started_at += 1;
+        handle.set_member_for_testing(
+            NodeId(2),
+            NodeState {
+                meta,
+                status: NodeStatus::Alive,
+                last_seen: Instant::now(),
+            },
+        );
+        assert!(handle.node_disk_state(NodeId(2)).is_none());
+    }
+
+    #[test]
+    fn disk_admission_older_broadcast_cannot_restore_full_after_recovery() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut handler = MetaHandler {
+            seen: HashMap::new(),
+            meta_tx: tx,
+        };
+        let mut broadcast = MetaBroadcast {
+            node_id: NodeId(2),
+            meta: test_meta(NodeId(2), 31002),
+            version: 2,
+        };
+        let mut disk = full_disk_announcement();
+        disk.state = s4_core::storage::disk_guard::DiskSpaceState::Ok;
+        handler
+            .receive_item(
+                &encode_meta(
+                    &broadcast,
+                    MetaTail {
+                        disk: Some(disk),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        broadcast.version = 1;
+        assert!(handler
+            .receive_item(
+                &encode_meta(
+                    &broadcast,
+                    MetaTail {
+                        disk: Some(full_disk_announcement()),
+                        ..Default::default()
+                    }
+                )
+                .unwrap(),
+                None
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            rx.try_recv().unwrap().2.disk.unwrap().state,
+            s4_core::storage::disk_guard::DiskSpaceState::Ok
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
     use crate::protocol::{
         EC_SET_LAYOUT_MIN_PROTOCOL_VERSION, EC_V2_MIN_PROTOCOL_VERSION, MIN_COMPATIBLE_VERSION,
         PROTOCOL_VERSION,
@@ -2206,6 +2727,7 @@ mod tests {
             local_pool_id: crate::identity::PoolId(1),
             members,
             local_node_id: NodeId(0),
+            capacity_provider: None,
             local_capacity: std::sync::Arc::new(std::sync::RwLock::new(LocalCapacity {
                 capacity: crate::identity::NodeCapacity::default(),
                 measured_at: Instant::now(),
@@ -2223,6 +2745,8 @@ mod tests {
             iam_config_local: IamConfigLocal::default(),
             generation_peers: GenerationPeers::default(),
             generation_local: GenerationLocal::default(),
+            disk_local: std::sync::Arc::default(),
+            disk_peers: std::sync::Arc::default(),
             announce: std::sync::Arc::default(),
         }
     }
@@ -2747,6 +3271,7 @@ mod tests {
             version: 7,
         };
         let adopted = MetaTail {
+            disk: None,
             pool_generation: None,
             bucket_configs_adopted: true,
             bucket_metadata_placement: None,
@@ -2798,6 +3323,7 @@ mod tests {
             digest: [7; 16],
         };
         let tail = MetaTail {
+            disk: None,
             pool_generation: None,
             bucket_configs_adopted: true,
             bucket_metadata_placement: None,
@@ -2925,6 +3451,7 @@ mod tests {
             ..PlacementRecord::starting(s3, crate::metadata_placement::QuorumShape::majority(5))
         };
         let tail = MetaTail {
+            disk: None,
             pool_generation: None,
             bucket_configs_adopted: true,
             bucket_metadata_placement: Some(record),
@@ -2952,6 +3479,7 @@ mod tests {
         assert_eq!(
             tail_6,
             MetaTail {
+                disk: None,
                 pool_generation: None,
                 bucket_configs_adopted: true,
                 bucket_metadata_placement: None,
@@ -4735,7 +5263,7 @@ mod tests {
     /// receive it in the next broadcast, and local placement which reads it
     /// directly. Updating one without the other would cause them to drift apart.
     #[test]
-    fn refresh_local_capacity_updates_the_broadcast_the_local_view_and_the_metrics() {
+    fn refresh_local_capacity_updates_views_without_writing_node_metrics() {
         let metrics = crate::test_metrics::TestMetrics::install();
         let mut meta = test_meta(NodeId(1), 9300);
         let cell = std::sync::Arc::new(std::sync::RwLock::new(LocalCapacity {
@@ -4757,9 +5285,67 @@ mod tests {
         assert_eq!(local.capacity.total_bytes, 900);
         assert_eq!(local.capacity.used_bytes, 400);
 
-        // The metrics show the same measurement the peers receive.
-        assert_eq!(metrics.value("s4_node_disk_total_bytes", &[]), Some(900.0));
-        assert_eq!(metrics.value("s4_node_disk_used_bytes", &[]), Some(400.0));
+        // Only the application's monitor owns these gauges.
+        assert_eq!(metrics.value("s4_node_disk_total_bytes", &[]), None);
+        assert_eq!(metrics.value("s4_node_disk_used_bytes", &[]), None);
+    }
+
+    #[tokio::test]
+    async fn shared_capacity_keeps_its_source_time_and_is_visible_before_the_next_gossip_tick() {
+        use s4_core::storage::capacity::{CapacityError, CapacitySource, DiskCapacity};
+        use s4_core::storage::disk_guard::{DiskClock, DiskGuard, DiskGuardConfig};
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+        struct Source(AtomicU64);
+        impl CapacitySource for Source {
+            fn measure(&self) -> Result<DiskCapacity, CapacityError> {
+                Ok(DiskCapacity {
+                    total_bytes: 1000,
+                    available_bytes: self.0.load(Ordering::SeqCst),
+                })
+            }
+        }
+        struct OldClock(Instant);
+        impl DiskClock for OldClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+        }
+        let source = Arc::new(Source(AtomicU64::new(900)));
+        let guard = Arc::new(
+            DiskGuard::new(
+                DiskGuardConfig::new(0.7, 0.0, 100, Duration::from_secs(1)).unwrap(),
+                source.clone(),
+            )
+            .unwrap()
+            .with_clock(Arc::new(OldClock(Instant::now() - Duration::from_secs(90)))),
+        );
+        guard.refresh().await.unwrap();
+        let provider: Arc<dyn crate::capacity::NodeCapacityProvider> =
+            Arc::new(crate::capacity::DiskGuardCapacity::new(guard.clone()));
+        let mut handle = GossipHandle::new_for_testing(HashMap::new());
+        handle.local_node_id = NodeId(1);
+        handle.capacity_provider = Some(provider.clone());
+        let mut meta = test_meta(NodeId(1), 9300);
+        refresh_local_capacity(Some(provider.as_ref()), &mut meta, &handle.local_capacity);
+        assert!(handle.node_capacity(NodeId(1)).unwrap().age >= Duration::from_secs(90));
+        assert_eq!(meta.capacity.available_bytes(), 900);
+        source.0.store(600, Ordering::SeqCst);
+        guard.refresh().await.unwrap();
+        assert_eq!(
+            handle.node_capacity(NodeId(1)).unwrap().capacity.available_bytes(),
+            600
+        );
+        assert_eq!(
+            meta.capacity.available_bytes(),
+            900,
+            "the test did not run a metadata tick"
+        );
+        refresh_local_capacity(Some(provider.as_ref()), &mut meta, &handle.local_capacity);
+        assert_eq!(meta.capacity.available_bytes(), 600);
+        assert!(handle.node_capacity(NodeId(1)).unwrap().age >= Duration::from_secs(90));
     }
 
     /// A caller that supplied no way to measure promised no fresh data. Passing
@@ -4801,6 +5387,7 @@ mod tests {
             local_pool_id: crate::PoolId(1),
             members: std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
             local_node_id: local,
+            capacity_provider: None,
             local_capacity: std::sync::Arc::new(std::sync::RwLock::new(LocalCapacity {
                 capacity: crate::identity::NodeCapacity {
                     total_bytes: 500,
@@ -4823,6 +5410,8 @@ mod tests {
             iam_config_local: IamConfigLocal::default(),
             generation_peers: GenerationPeers::default(),
             generation_local: GenerationLocal::default(),
+            disk_local: std::sync::Arc::default(),
+            disk_peers: std::sync::Arc::default(),
             announce: std::sync::Arc::default(),
         };
 

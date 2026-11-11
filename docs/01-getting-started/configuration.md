@@ -1,7 +1,7 @@
 # Configuration
 
-S4 is configured through environment variables. All settings have sensible defaults for
-development, so a server started with no configuration at all will run.
+S4 is configured through environment variables. Defaults suit typical development filesystems; small data filesystems need explicit disk
+thresholds as described in [Disk Monitoring](#disk-monitoring).
 
 This page is the complete reference. Feature pages link here rather than repeating the tables.
 
@@ -99,6 +99,69 @@ The rules are the same for every variable:
 
 A Docker Compose example is in [Docker Deployment](../08-deployment/docker.md#credentials-from-docker-secrets).
 
+## Disk Monitoring
+
+A single monitor measures the filesystem used by volumes, metadata and internal files in
+`single` and `cluster` mode. Those directories must share one filesystem. Gateway mode does not
+run a local disk monitor. Disk states and measurement freshness appear in the protected
+`GET /api/admin/node/health` response and Prometheus metrics.
+
+| Variable | Description | Default | Example |
+|----------|-------------|---------|---------|
+| `S4_DISK_WARN_RATIO` | Occupied share that enters `warn`; finite and strictly between `0.02` and `1` | `0.85` | `0.70` |
+| `S4_DISK_RESERVE_RATIO` | Free share used to calculate the reserve; finite in `[0, 1)` | `0.05` | `0.05` |
+| `S4_DISK_RESERVE_BYTES` | Minimum reserve, as a nonnegative integer number of bytes | `2147483648` | `12582912` |
+| `S4_DISK_CHECK_INTERVAL_MS` | Positive integer milliseconds between capacity checks | `1000` | `200` |
+
+The effective reserve is the larger of the byte limit and the free-share limit (rounded up),
+capped at half the filesystem. The warning threshold must be below the occupied share at that
+reserve. In a cluster, `S4_REBALANCE_MIN_FREE_RATIO` must exceed the effective reserved share;
+for an EC pool, `S4_EC_SET_FULL_THRESHOLD` must precede its occupied boundary. Invalid values
+stop startup with the variable name and reason. Known-size checks run before services start
+and after every successful sample, including after a resize; an incompatible resize stops the
+node with a configuration error. With an unknown size, these checks wait for a successful sample.
+
+A small filesystem needs explicit thresholds. For a 96 MiB filesystem, for example:
+
+```bash
+export S4_DISK_WARN_RATIO=0.70
+export S4_DISK_RESERVE_RATIO=0.05
+export S4_DISK_RESERVE_BYTES=12582912
+export S4_DISK_CHECK_INTERVAL_MS=200
+# For a cluster:
+export S4_REBALANCE_MIN_FREE_RATIO=0.20
+# For an EC pool:
+export S4_EC_SET_FULL_THRESHOLD=0.80
+```
+
+This leaves a 12 MiB reserve and places the `full` boundary at 87.5% used. The default 2 GiB
+reserve would be capped at 48 MiB on this disk and conflict with the default warning threshold.
+`S4_DISK_RESERVE_RATIO=0` with `S4_DISK_RESERVE_BYTES=0` disables space-based admission and
+logs `Disk reserve is disabled` at startup; warning monitoring continues.
+
+`full` begins below the reserve and clears only above 1.5 times the reserve. `warn` clears
+below `S4_DISK_WARN_RATIO - 0.02`. A large release may go straight from `full` to `ok`.
+Each transition is logged once. A failed measurement retains the last capacity and state,
+its original timestamp and a stale indication. Before the first success, unknown numbers in
+health are `null`; failure alone does not mean the disk is full. Health reads saved state and
+performs no filesystem measurement. `node.status` remains membership status; a full local disk
+adds the overall local status `degraded`.
+
+In `single` and `cluster` modes, object writes and multipart uploads preserve this reserve and return HTTP `507`
+with S3 code `InsufficientStorage` when their physical allocation cannot fit. Deletion and multipart
+abort can use the reserve for metadata, but return `507` if even that allocation cannot fit. Logical
+deletion does not immediately release bytes from append-only volumes; writes resume after physical
+space is freed and a successful measurement clears the recovery boundary.
+
+In a cluster, fresh disk announcements exclude full replicas from data writes; the remaining nodes
+must still meet every write quorum. Otherwise disk refusals yield `507`, which may follow a partial
+write on some replicas. Stale or missing announcements do not block attempts, and receiver admission
+remains authoritative. Cleanup may use the reserve; full nodes remain alive and continue serving reads.
+Keep operating-system free-space alerts and leave room for metadata and compaction. Compaction
+admission and poisoned-index recovery are not yet connected.
+A missing first measurement does not itself refuse writes, so reserve guarantees require a successful
+capacity sample.
+
 ## Lifecycle Policies
 
 | Variable | Description | Default | Example |
@@ -192,7 +255,7 @@ Only meaningful on an erasure-coded pool (`S4_POOL_TYPE=ec`). See
 | `S4_EC_TOMBSTONE_RETIRE_GRACE_SECS` | Extra grace after `S4_EC_GC_GRACE_SECS` before a tombstone is removed from every metadata node of the pool at once. It gives each shard owner a sweep of its own in which to release its shards; an owner that has not swept by then keeps shards no manifest names, which the orphan sweep collects instead | `3600` | `7200` |
 | `S4_EC_MULTI_SET_ENABLED` | Allow more than one erasure set in a pool. With it off, every new object goes to the pool's default set and behaviour is identical to EC v1 | `false` | `true` |
 | `S4_EC_PLACEMENT_STRATEGY` | How a new object picks its erasure set: `round_robin` or `free_space`. Only meaningful with `S4_EC_MULTI_SET_ENABLED=true` | `round_robin` | `free_space` |
-| `S4_EC_SET_FULL_THRESHOLD` | Used-space ratio at which a set stops taking new objects. The set stays active and takes writes again on its own once space is freed | `0.9` | `0.85` |
+| `S4_EC_SET_FULL_THRESHOLD` | With multi-set placement enabled, used-space ratio at which a set stops accepting new EC placement. A successful RF=3 write still returns `200`; subsequent encoding requires space and enabled auto-tiering. See [capacity and replicated fallback](../04-features/erasure-coding.md#planning-capacity) | `0.9` | `0.85` |
 | `S4_EC_CAPACITY_MAX_AGE_SECS` | How old a node capacity report may be before placement stops believing it. Past this age the set counts as unmeasured and `free_space` places as `round_robin` does | `300` | `120` |
 | `S4_EC_SET_REFRESH_SECS` | How often a node re-reads the pool's erasure-set list. An operator adds a set on one node; this is the worst-case lag before the others serve its objects. Also the tick on which a node refreshes its own presence record, which is what the downtime above is measured against | `30` | `10` |
 | `S4_EC_LONG_OFFLINE_REJOIN_POLICY` | What a node that was away longer than `S4_MAX_REJOIN_DOWNTIME_DAYS` may do: `needs_bootstrap` refuses erasure-coded reads until its shards are rebuilt, `require_admin_approval` waits for an explicit operator approval | `needs_bootstrap` | `require_admin_approval` |

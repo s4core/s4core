@@ -66,6 +66,9 @@ cache/
 # Script 62 keeps the logs of a failed run, and the group results of every run.
 /cluster-iam-test/
 /ci-cluster-iam/
+# Script 63 keeps logs, acknowledged operations and group results.
+/disk-full-test/
+/ci-disk-full-test/
 
 # Coverage and profiling
 *.profraw

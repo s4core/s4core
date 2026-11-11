@@ -116,3 +116,6 @@ pub mod erasure_coding;
 // Example (Phase 10):
 //   pub mod node_replacer;     // impl NodeReplacer for AutomatedNodeReplacer
 //   pub mod rolling_upgrade;   // impl RollingUpgrader for EnterpriseRollingUpgrader
+
+/// Trusted admission classification for physical EC data.
+pub mod disk_admission;

@@ -90,6 +90,7 @@ pub struct NodeRpcServer {
     iam_copy: Option<Arc<IamCopy>>,
     iam_own_users: Option<Arc<IamOwnUsers>>,
     pool_move: PoolMoveSlot,
+    multipart_transfer: MultipartTransferSlot,
     started_at: std::time::Instant,
 }
 
@@ -103,6 +104,9 @@ pub trait PoolMoveResponder: Send + Sync {
 /// Where the answerer of `PoolMove` is put once the node has built it: the
 /// gRPC server starts before the placement it reports on.
 pub type PoolMoveSlot = Arc<std::sync::OnceLock<Arc<dyn PoolMoveResponder>>>;
+
+/// Native upload handover, also available when this pool is not growing.
+pub type MultipartTransferSlot = Arc<std::sync::OnceLock<Arc<crate::rebalance::MultipartTransfer>>>;
 
 impl NodeRpcServer {
     /// Create a new gRPC server instance without a storage engine.
@@ -130,6 +134,7 @@ impl NodeRpcServer {
             iam_copy: None,
             iam_own_users: None,
             pool_move: PoolMoveSlot::default(),
+            multipart_transfer: MultipartTransferSlot::default(),
             started_at: std::time::Instant::now(),
         }
     }
@@ -138,6 +143,12 @@ impl NodeRpcServer {
     /// then the call is unavailable.
     pub fn with_pool_move(mut self, slot: PoolMoveSlot) -> Self {
         self.pool_move = slot;
+        self
+    }
+
+    /// Enable multipart hint handover independently of pool-growth status.
+    pub fn with_multipart_transfer(mut self, slot: MultipartTransferSlot) -> Self {
+        self.multipart_transfer = slot;
         self
     }
 
@@ -364,6 +375,22 @@ impl s4_node_server::S4Node for NodeRpcServer {
         request: Request<proto::PoolMoveRequest>,
     ) -> Result<Response<proto::PoolMoveResponse>, Status> {
         let Some(responder) = self.pool_move.get() else {
+            if let (Some(transfer), Some(upload)) = (
+                self.multipart_transfer.get(),
+                request.get_ref().hand_over_upload.as_ref(),
+            ) {
+                let outcome = transfer.answer_hand_over(upload).await;
+                let (upload_outcome, upload_error) = outcome.outcome();
+                return Ok(Response::new(proto::PoolMoveResponse {
+                    upload_no_room: matches!(
+                        outcome,
+                        crate::rebalance::UploadHandedOver::NoRoom(_)
+                    ),
+                    upload_outcome,
+                    upload_error,
+                    ..Default::default()
+                }));
+            }
             return Err(Status::unavailable(
                 "this node has not set up its part in the pool's growth yet",
             ));
@@ -440,9 +467,16 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => Ok(Response::new(proto::WriteBlobResponse {
+                no_room: true,
+                error: reason,
+                ..Default::default()
+            })),
             Err(e) => {
                 error!(error = %e, "replica write failed");
                 Ok(Response::new(proto::WriteBlobResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     local_sequence: 0,
@@ -502,9 +536,16 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => Ok(Response::new(proto::DeleteBlobResponse {
+                no_room: true,
+                error: reason,
+                ..Default::default()
+            })),
             Err(e) => {
                 error!(error = %e, "replica delete failed");
                 Ok(Response::new(proto::DeleteBlobResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     local_sequence: 0,
@@ -532,9 +573,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::DetachObjectDataResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica detach failed");
                 Ok(Response::new(proto::DetachObjectDataResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     detached: false,
@@ -559,9 +609,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::AttachObjectDataResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica attach failed");
                 Ok(Response::new(proto::AttachObjectDataResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     attached: false,
@@ -586,9 +645,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::RestoreNamespaceEntryResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica namespace restore failed");
                 Ok(Response::new(proto::RestoreNamespaceEntryResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     restored: false,
@@ -613,9 +681,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::CreateMultipartUploadReplicaResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica multipart create failed");
                 Ok(Response::new(proto::CreateMultipartUploadReplicaResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     epoch_mismatch: false,
@@ -639,9 +716,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::UploadMultipartPartReplicaResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica multipart part failed");
                 Ok(Response::new(proto::UploadMultipartPartReplicaResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     etag: String::new(),
@@ -695,10 +781,19 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => Ok(Response::new(
+                proto::CompleteMultipartUploadReplicaResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                },
+            )),
             Err(e) => {
                 error!(error = %e, "replica multipart complete failed");
                 Ok(Response::new(
                     proto::CompleteMultipartUploadReplicaResponse {
+                        no_room: false,
                         success: false,
                         error: e.to_string(),
                         index_record: Vec::new(),
@@ -724,9 +819,18 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => {
+                Ok(Response::new(proto::AbortMultipartUploadReplicaResponse {
+                    no_room: true,
+                    error: reason,
+                    ..Default::default()
+                }))
+            }
             Err(e) => {
                 error!(error = %e, "replica multipart abort failed");
                 Ok(Response::new(proto::AbortMultipartUploadReplicaResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     epoch_mismatch: false,
@@ -773,9 +877,16 @@ impl s4_node_server::S4Node for NodeRpcServer {
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
+            Err(ClusterError::NoRoom(reason)) => Ok(Response::new(proto::WriteBlobResponse {
+                no_room: true,
+                error: reason,
+                ..Default::default()
+            })),
             Err(e) => {
                 error!(error = %e, "streamed replica write failed");
                 Ok(Response::new(proto::WriteBlobResponse {
+                    no_room: false,
                     success: false,
                     error: e.to_string(),
                     local_sequence: 0,
@@ -1266,17 +1377,21 @@ impl s4_node_server::S4Node for NodeRpcServer {
             let delete_req = delete_request_from_hint(hint_req);
             return match handler.handle_delete(&delete_req).await {
                 Ok(resp) if resp.success => Ok(Response::new(proto::HintResponse {
+                    no_room: false,
                     accepted: true,
                     error: String::new(),
                 })),
                 Ok(resp) => Ok(Response::new(proto::HintResponse {
+                    no_room: resp.no_room,
                     accepted: false,
                     error: resp.error,
                 })),
                 Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                     Err(cluster_error_to_status(e))
                 }
+                Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
                 Err(e) => Ok(Response::new(proto::HintResponse {
+                    no_room: matches!(e, ClusterError::NoRoom(_)),
                     accepted: false,
                     error: e.to_string(),
                 })),
@@ -1307,17 +1422,21 @@ impl s4_node_server::S4Node for NodeRpcServer {
 
         match handler.handle_write(&write_req).await {
             Ok(resp) if resp.success => Ok(Response::new(proto::HintResponse {
+                no_room: false,
                 accepted: true,
                 error: String::new(),
             })),
             Ok(resp) => Ok(Response::new(proto::HintResponse {
+                no_room: resp.no_room,
                 accepted: false,
                 error: resp.error,
             })),
             Err(e @ ClusterError::PlacementGenerationFenced { .. }) => {
                 Err(cluster_error_to_status(e))
             }
+            Err(e) if e.is_index_poisoned() => Err(cluster_error_to_status(e)),
             Err(e) => Ok(Response::new(proto::HintResponse {
+                no_room: matches!(e, ClusterError::NoRoom(_)),
                 accepted: false,
                 error: e.to_string(),
             })),
@@ -1487,6 +1606,7 @@ fn content_digest_to_proto(digest: EcContentDigest) -> proto::EcContentDigest {
 
 fn cluster_error_to_status(error: ClusterError) -> Status {
     match error {
+        ClusterError::IndexPoisoned(message) => crate::rpc::index_poisoned_status(message),
         ClusterError::ObjectNotFound { .. } => Status::not_found(error.to_string()),
         ClusterError::PlacementGenerationFenced { .. } => {
             Status::failed_precondition(error.to_string())

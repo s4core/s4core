@@ -2,6 +2,26 @@
 
 S4 supports standard S3 object operations.
 
+PUT, CopyObject and browser POST return HTTP `507` with XML code
+`InsufficientStorage` when there is insufficient room for data and metadata while preserving the
+configured disk reserve. This also applies to empty objects, overwrites, versioned objects and
+content that could be deduplicated. A local admission refusal preserves the previous object and versions;
+Object Lock fields are committed together with a successful PUT. In a cluster, the coordinator
+returns `507` when disk-space refusals prevent the required write quorum; two acknowledgements
+still succeed when the third replica is full. A cluster `507` may follow a partial write on some
+replicas, so it does not establish that the object is absent. During rolling upgrades an older
+coordinator may report the same shortage as `503`.
+
+A full erasure set alone does not cause `507`: with multi-set placement enabled,
+a write acknowledged by RF=3 quorum returns `200` and remains replicated. Later
+encoding requires space and enabled auto-tiering. See
+[EC capacity and fallback](../04-features/erasure-coding.md#planning-capacity).
+
+DELETE may use the reserve for its metadata changes. If that space is also exhausted it returns
+`507`. DeleteObjects keeps HTTP `200` and reports `InsufficientStorage` separately for each refused
+key. Deleting references does not immediately free volume bytes, so the disk may remain `full`.
+See [disk settings](../01-getting-started/configuration.md#disk-monitoring).
+
 ## PutObject
 
 Uploads an object to a bucket.

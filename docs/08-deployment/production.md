@@ -69,7 +69,9 @@ export S4_DATA_DIR=/var/lib/s4
 
 ### NVMe for Metadata
 
-For best performance, place the metadata database on NVMe storage. The fjall database handles frequent small writes and benefits from low-latency storage.
+The fjall database benefits from low-latency NVMe storage. Keep metadata, volumes and auxiliary
+directories on the same filesystem: local capacity accounting requires it and startup rejects
+incompatible mounts.
 
 ### Disk Space Monitoring
 
@@ -78,6 +80,46 @@ Monitor disk usage and set alerts before running out of space. S4 needs space fo
 - Volume files (object data)
 - fjall database directory (metadata)
 - Temporary files (multipart uploads in progress)
+
+In `single` and `cluster` modes, writes preserve a configurable reserve and return `507 InsufficientStorage`
+before consuming it. DELETE, lifecycle and multipart abort use the reserve for metadata changes;
+they cannot create space merely by dropping references. Free physical space, then allow the next
+measurement to cross the recovery boundary. Do not delete storage files manually.
+
+Tune [disk settings](../01-getting-started/configuration.md#disk-monitoring) for the filesystem size,
+and monitor disk state, available bytes, sample freshness and `s4_disk_write_refused_total`. Reserve
+is also needed by background metadata work. In a cluster, a full node stays alive and serves reads;
+remaining replicas can acknowledge writes when they meet quorum. Fresh disk announcements can
+prevent an impossible write before data is sent. Unknown or stale announcements do not prohibit
+an attempt: each receiver checks its own physical budget. Cluster `507` can follow a partial write,
+so retry according to the operation's existing semantics rather than assuming no replica accepted it.
+
+With multi-set EC placement enabled, full erasure sets stop accepting new EC data.
+A write acknowledged by RF=3 quorum still returns `200` and stays replicated, consuming
+more space until capacity and enabled auto-tiering allow encoding. This differs from a
+physical disk-space refusal that prevents write quorum and returns `507`.
+See [EC capacity and fallback](../04-features/erasure-coding.md#planning-capacity).
+
+Updated senders retain hints and defer repair and pool movement on disk-space refusals. After
+physical space is released, delivery and repair resume; a full new owner cannot justify cutover.
+During rolling upgrades, older coordinators may return `503` and retain their previous hint behavior.
+
+Deleting objects frees their space only when compaction reclaims the volume that holds them.
+Volumes are never rewritten in place: compaction copies the live objects of a volume elsewhere and
+then removes the whole file, and a volume with nothing live left is removed without copying. Copying
+needs room of its own, and compaction never leaves less than half the reserve free: a volume whose
+live data would not fit is skipped and retried by a later run. The skip is logged once per run as a
+warning and counted in `s4_disk_write_refused_total{path="compaction"}`. On a nearly full node, delete
+whole sets of older objects first: their volumes then empty completely and come back without any copy.
+Volumes still held by an active download are reclaimed on a later compaction pass after that read
+finishes, so a download already started can complete even if its object is deleted meanwhile.
+
+If the disk did run out (the reserve was disabled, or another process took the space), the metadata
+index may refuse every write until the node restarts. The node then logs an error saying so,
+reports `poisoned` as its disk state in its health and `s4_storage_index_poisoned 1`, answers writes
+with `503` and `Retry-After`, and its readiness check (`/minio/health/ready`) answers `503`, so that a
+load balancer stops sending it requests. Reads keep working. Free space, then restart the node:
+freeing space alone does not clear the state. Everything acknowledged before reads back afterwards.
 
 ## Performance
 

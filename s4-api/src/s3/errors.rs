@@ -142,6 +142,10 @@ pub enum S3Error {
     #[error("The server side encryption configuration was not found")]
     ServerSideEncryptionConfigurationNotFound,
 
+    /// The decoded request body exceeds the configured upload limit.
+    #[error("The request body is too large")]
+    EntityTooLarge,
+
     /// The storage pool has no room left for the object.
     #[error("There is not enough space to store the object")]
     InsufficientStorage,
@@ -186,6 +190,7 @@ impl S3Error {
             S3Error::ServerSideEncryptionConfigurationNotFound => {
                 "ServerSideEncryptionConfigurationNotFoundError"
             }
+            S3Error::EntityTooLarge => "EntityTooLarge",
             S3Error::InsufficientStorage => "InsufficientStorage",
             S3Error::ServiceUnavailable(_) => "ServiceUnavailable",
         }
@@ -222,6 +227,7 @@ impl S3Error {
             S3Error::BadDigest => StatusCode::BAD_REQUEST,
             S3Error::InvalidStorageClass => StatusCode::BAD_REQUEST,
             S3Error::ServerSideEncryptionConfigurationNotFound => StatusCode::NOT_FOUND,
+            S3Error::EntityTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             S3Error::InsufficientStorage => StatusCode::INSUFFICIENT_STORAGE,
             S3Error::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         }

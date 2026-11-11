@@ -2,6 +2,15 @@
 
 S4 supports S3-compatible lifecycle policies for automatic object management. Use lifecycle rules to automatically delete objects after a specified number of days, clean up old versions, or remove expired delete markers.
 
+Single-node lifecycle evaluates current objects, noncurrent versions and keys whose latest version
+is a delete marker. A noncurrent version's age starts when its immediate newer version was created.
+Deleting the only remaining delete marker removes that marker permanently. These actions also run
+when disk state is `full`, using reserved space for metadata; if that allocation is unavailable,
+the pass fails and a later pass can retry. Logical deletion does not immediately free volume bytes.
+
+When upgrading, review existing noncurrent-version and expired-delete-marker rules: eligible versions
+and orphan markers left behind by earlier releases now become eligible for actual deletion.
+
 ## Supported Rules
 
 | Rule Type | Description |
