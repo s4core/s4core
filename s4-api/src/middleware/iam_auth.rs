@@ -27,7 +27,7 @@ use crate::auth::signature_v2::{
 use crate::auth::signature_v4::{
     verify_signature_v4, verify_signature_v4_with_iam_data, SignatureRequestData,
 };
-use crate::auth::Credentials;
+use crate::auth::{Credentials, RequestAuth};
 use crate::s3::errors::S3Error;
 use crate::server::AppState;
 
@@ -56,21 +56,21 @@ pub async fn iam_auth_middleware(
         std::env::var("S4_DISABLE_AUTH").unwrap_or_default().parse::<u8>().unwrap_or(0) == 1;
 
     if auth_disabled {
+        request.extensions_mut().insert(RequestAuth::Disabled);
         return next.run(request).await;
     }
 
-    // POST object uploads use multipart/form-data with policy-based auth
-    // inside the form body. They don't have Authorization header or presigned
-    // query params, so we must let them through here — auth is done in the handler.
-    let is_post_object_upload = request.method() == axum::http::Method::POST
-        && request
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.starts_with("multipart/form-data"))
-            .unwrap_or(false);
-
-    if is_post_object_upload {
+    // The bucket router uses this same classification, including decoded query
+    // parameters and Axum's MIME parser. Other S3 POST operations authenticate
+    // normally even when their Content-Type claims to be a browser form.
+    if crate::server::is_browser_post(
+        request.method().clone(),
+        request.uri().clone(),
+        request.headers().clone(),
+    )
+    .await
+    {
+        request.extensions_mut().insert(RequestAuth::BrowserPostPending);
         return next.run(request).await;
     }
 
@@ -91,7 +91,7 @@ pub async fn iam_auth_middleware(
         // Try IAM first, then fallback to ENV credentials
         match verify_signature_v2_with_iam_data(v2_data, &iam_storage).await {
             Ok(user) => {
-                request.extensions_mut().insert::<User>(user);
+                set_authenticated(&mut request, user);
                 return next.run(request).await;
             }
             Err(e) => {
@@ -108,7 +108,7 @@ pub async fn iam_auth_middleware(
                             Ok(()) => {
                                 debug!("V2 legacy ENV authentication successful");
                                 let legacy_user = create_legacy_user(&state);
-                                request.extensions_mut().insert::<User>(legacy_user);
+                                set_authenticated(&mut request, legacy_user);
                                 return next.run(request).await;
                             }
                             Err(legacy_err) => {
@@ -142,7 +142,7 @@ pub async fn iam_auth_middleware(
     match verify_signature_v4_with_iam_data(req_data, &iam_storage).await {
         Ok(user) => {
             // Store authenticated user in request extensions for permission checks
-            request.extensions_mut().insert::<User>(user);
+            set_authenticated(&mut request, user);
             next.run(request).await
         }
         Err(e) => {
@@ -163,7 +163,7 @@ pub async fn iam_auth_middleware(
                         Ok(()) => {
                             debug!("Legacy ENV authentication successful");
                             let legacy_user = create_legacy_user(&state);
-                            request.extensions_mut().insert::<User>(legacy_user);
+                            set_authenticated(&mut request, legacy_user);
                             return next.run(request).await;
                         }
                         Err(legacy_err) => {
@@ -207,7 +207,7 @@ fn answer_of(iam_error: S3Error, environment_error: S3Error) -> S3Error {
 }
 
 /// Creates a synthetic SuperUser for legacy ENV-based authentication.
-fn create_legacy_user(state: &AppState) -> User {
+pub(crate) fn create_legacy_user(state: &AppState) -> User {
     User {
         id: "legacy-env-user".to_string(),
         username: "env-admin".to_string(),
@@ -223,6 +223,12 @@ fn create_legacy_user(state: &AppState) -> User {
         credential_version: 0,
         created_epoch: 0,
     }
+}
+
+fn set_authenticated(request: &mut Request, mut user: User) {
+    user.secret_key = None;
+    request.extensions_mut().insert(user.clone());
+    request.extensions_mut().insert(RequestAuth::Authenticated(Box::new(user)));
 }
 
 /// Helper to create XML error response.

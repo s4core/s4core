@@ -75,7 +75,13 @@ pub async fn refuse_writes_of_a_poisoned_index(
     request: Request,
     next: Next,
 ) -> Response {
-    if state.index_write_state.is_poisoned() && is_s3_mutation(&request) {
+    // A browser form authenticates from its policy before applying the same
+    // refusal in its handler. Missing credentials must still answer 403.
+    let pending_form = matches!(
+        request.extensions().get::<crate::auth::RequestAuth>(),
+        Some(crate::auth::RequestAuth::BrowserPostPending)
+    );
+    if state.index_write_state.is_poisoned() && is_s3_mutation(&request) && !pending_form {
         return S3Error::ServiceUnavailable(s4_core::StorageError::IndexPoisoned.to_string())
             .into_response();
     }

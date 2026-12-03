@@ -34,9 +34,10 @@ use s4_cluster::{
 use s4_core::storage::{BitcaskStorageEngine, StorageEngine};
 use s4_core::types::StorageClass;
 use s4_features::iam::{
-    jwt::generate_secret as generate_jwt_secret, models::User, AuthService, IamStorage, JwtManager,
+    jwt::generate_secret as generate_jwt_secret, AuthService, IamStorage, JwtManager,
 };
 
+use crate::auth::RequestAuth;
 use crate::s3::errors::S3Error;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -646,35 +647,30 @@ impl StorageEngine for IamStorageAdapter {
 /// Checks if the user has read permission.
 ///
 /// Returns `Ok(())` if the user can read, or an error response if not.
-/// When auth is disabled (S4_DISABLE_AUTH=1), the user will be None and
-/// all operations are allowed.
+/// Only an explicit disabled state bypasses permission checks. A missing
+/// principal or a form awaiting authentication never grants access.
 #[inline]
 #[allow(clippy::result_large_err)] // Response is the standard axum error type
-fn check_read_permission(user: Option<&User>) -> Result<(), Response> {
-    if let Some(user) = user {
-        if !user.role.can_read() {
-            return Err(S3Error::AccessDenied.into_response());
-        }
+fn check_read_permission(auth: Option<&RequestAuth>) -> Result<(), Response> {
+    match auth {
+        Some(RequestAuth::Disabled) => Ok(()),
+        Some(RequestAuth::Authenticated(user)) if user.role.can_read() => Ok(()),
+        _ => Err(S3Error::AccessDenied.into_response()),
     }
-    // If user is None, auth is disabled - allow all
-    Ok(())
 }
 
 /// Checks if the user has write permission.
 ///
 /// Returns `Ok(())` if the user can write, or an error response if not.
-/// When auth is disabled (S4_DISABLE_AUTH=1), the user will be None and
-/// all operations are allowed.
+/// A pending form must establish its own principal before checking writes.
 #[inline]
 #[allow(clippy::result_large_err)] // Response is the standard axum error type
-fn check_write_permission(user: Option<&User>) -> Result<(), Response> {
-    if let Some(user) = user {
-        if !user.role.can_write() {
-            return Err(S3Error::AccessDenied.into_response());
-        }
+fn check_write_permission(auth: Option<&RequestAuth>) -> Result<(), Response> {
+    match auth {
+        Some(RequestAuth::Disabled) => Ok(()),
+        Some(RequestAuth::Authenticated(user)) if user.role.can_write() => Ok(()),
+        _ => Err(S3Error::AccessDenied.into_response()),
     }
-    // If user is None, auth is disabled - allow all
-    Ok(())
 }
 
 /// Query parameters for routing decisions.
@@ -762,13 +758,13 @@ struct BucketConfigQueryParams {
 async fn get_bucket_router(
     state: State<AppState>,
     path: Path<String>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(config_params): Query<BucketConfigQueryParams>,
     Query(list_params): Query<handlers::bucket::ListObjectsQuery>,
     Query(versions_params): Query<handlers::ListObjectVersionsQuery>,
 ) -> axum::response::Response {
     // Check read permission (all GET bucket operations require read)
-    if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -806,13 +802,13 @@ async fn get_bucket_router(
 async fn put_bucket_router(
     state: State<AppState>,
     path: Path<String>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     headers: HeaderMap,
     Query(params): Query<BucketConfigQueryParams>,
     body: Bytes,
 ) -> axum::response::Response {
     // Check write permission (all PUT bucket operations require write)
-    if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -840,11 +836,11 @@ async fn put_bucket_router(
 async fn delete_bucket_router(
     state: State<AppState>,
     path: Path<String>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(params): Query<BucketConfigQueryParams>,
 ) -> axum::response::Response {
     // Check write permission (all DELETE bucket operations require write)
-    if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -863,23 +859,50 @@ async fn delete_bucket_router(
 }
 
 /// Routes POST requests for bucket operations (including POST object upload).
+///
+/// Share the operation and MIME classification with the authentication layer.
+/// Axum parses the header without polling this empty probe's body; the real
+/// request body is left untouched for authentication in the form handler.
+pub(crate) async fn is_browser_post(
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> bool {
+    use axum::extract::FromRequest;
+
+    if method != Method::POST {
+        return false;
+    }
+    let Some(bucket) = uri.path().strip_prefix('/') else {
+        return false;
+    };
+    if bucket.is_empty() || bucket.contains('/') {
+        return false;
+    }
+    let Ok(Query(params)) = Query::<BucketConfigQueryParams>::try_from_uri(&uri) else {
+        return false;
+    };
+    if params.sql.is_some() || params.delete.is_some() {
+        return false;
+    }
+
+    let mut probe = axum::extract::Request::new(Body::empty());
+    *probe.headers_mut() = headers;
+    axum::extract::Multipart::from_request(probe, &()).await.is_ok()
+}
+
+/// Dispatch bucket POST only after the middleware classified its authentication.
 async fn post_bucket_router(
     state: State<AppState>,
     path: Path<String>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(params): Query<BucketConfigQueryParams>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> axum::response::Response {
-    let is_multipart = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.starts_with("multipart/form-data"))
-        .unwrap_or(false);
-
     if params.sql.is_some() {
         // S4 SQL query — requires read permission (read-only query)
-        if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+        if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
             return response;
         }
 
@@ -893,7 +916,7 @@ async fn post_bucket_router(
         handlers::bucket_sql_query(state, path, headers, body).await
     } else if params.delete.is_some() {
         // Check write permission (DeleteObjects requires write)
-        if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+        if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
             return response;
         }
 
@@ -905,7 +928,18 @@ async fn post_bucket_router(
             }
         };
         handlers::delete_objects(state, path, headers, body).await.into_response()
-    } else if is_multipart {
+    } else if is_browser_post(
+        request.method().clone(),
+        request.uri().clone(),
+        headers.clone(),
+    )
+    .await
+    {
+        match auth.as_ref().map(|e| &e.0) {
+            Some(RequestAuth::Disabled | RequestAuth::BrowserPostPending) => {}
+            Some(RequestAuth::Authenticated(user)) if user.role.can_write() => {}
+            _ => return S3Error::AccessDenied.into_response(),
+        }
         use axum::extract::FromRequest;
         let multipart = match axum::extract::Multipart::from_request(request, &state.0).await {
             Ok(m) => m,
@@ -913,7 +947,7 @@ async fn post_bucket_router(
                 return S3Error::InvalidRequest("Invalid multipart body".into()).into_response()
             }
         };
-        handlers::post_object(state, path, headers, multipart).await.into_response()
+        handlers::post_object(state, path, auth, multipart).await.into_response()
     } else {
         S3Error::MethodNotAllowed.into_response()
     }
@@ -926,13 +960,13 @@ async fn post_bucket_router(
 async fn put_object_router(
     state: State<AppState>,
     path: Path<(String, String)>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(params): Query<ObjectQueryParams>,
     headers: HeaderMap,
     body: Body,
 ) -> axum::response::Response {
     // Check write permission (all PUT object operations require write)
-    if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -997,12 +1031,12 @@ async fn put_object_router(
 async fn delete_object_router(
     state: State<AppState>,
     path: Path<(String, String)>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     headers: HeaderMap,
     Query(params): Query<ObjectQueryParams>,
 ) -> axum::response::Response {
     // Check write permission (all DELETE object operations require write)
-    if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -1044,20 +1078,20 @@ async fn delete_object_router(
 async fn post_object_router(
     state: State<AppState>,
     path: Path<(String, String)>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(params): Query<ObjectQueryParams>,
     headers: HeaderMap,
     body: Bytes,
 ) -> axum::response::Response {
     // If "uploads" query param is present, this is CreateMultipartUpload
     if params.uploads.is_some() {
-        if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+        if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
             return response;
         }
         handlers::create_multipart_upload(state, path, headers).await.into_response()
     } else if params.upload_id.is_some() {
         // If uploadId is present, this is CompleteMultipartUpload
-        if let Err(response) = check_write_permission(user.as_ref().map(|e| &e.0)) {
+        if let Err(response) = check_write_permission(auth.as_ref().map(|e| &e.0)) {
             return response;
         }
         let query = handlers::multipart::MultipartQuery {
@@ -1072,7 +1106,7 @@ async fn post_object_router(
             .into_response()
     } else if params.select.is_some() || params.select_type.is_some() {
         // S3 SelectObjectContent — requires read permission (read-only query)
-        if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+        if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
             return response;
         }
         handlers::select_object_content(state, path, headers, body).await
@@ -1086,12 +1120,12 @@ async fn post_object_router(
 async fn get_object_router(
     state: State<AppState>,
     path: Path<(String, String)>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     headers: HeaderMap,
     Query(params): Query<ObjectQueryParams>,
 ) -> axum::response::Response {
     // Check read permission (all GET object operations require read)
-    if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -1181,10 +1215,10 @@ async fn get_object_router(
 /// Routes GET / request - ListBuckets.
 async fn list_buckets_router(
     state: State<AppState>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
 ) -> axum::response::Response {
     // Check read permission (ListBuckets requires read)
-    if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -1195,10 +1229,10 @@ async fn list_buckets_router(
 async fn head_bucket_router(
     state: State<AppState>,
     path: Path<String>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
 ) -> axum::response::Response {
     // Check read permission (HeadBucket requires read)
-    if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -1209,11 +1243,11 @@ async fn head_bucket_router(
 async fn head_object_router(
     state: State<AppState>,
     path: Path<(String, String)>,
-    user: Option<Extension<User>>,
+    auth: Option<Extension<RequestAuth>>,
     Query(params): Query<ObjectQueryParams>,
 ) -> axum::response::Response {
     // Check read permission (HeadObject requires read)
-    if let Err(response) = check_read_permission(user.as_ref().map(|e| &e.0)) {
+    if let Err(response) = check_read_permission(auth.as_ref().map(|e| &e.0)) {
         return response;
     }
 
@@ -1573,6 +1607,22 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_or_pending_authentication_grants_no_permissions() {
+        for auth in [None, Some(&RequestAuth::BrowserPostPending)] {
+            assert_eq!(
+                check_read_permission(auth).unwrap_err().status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                check_write_permission(auth).unwrap_err().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert!(check_read_permission(Some(&RequestAuth::Disabled)).is_ok());
+        assert!(check_write_permission(Some(&RequestAuth::Disabled)).is_ok());
+    }
 
     #[test]
     fn test_server_config_creation() {

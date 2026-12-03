@@ -43,6 +43,34 @@ curl -X PUT http://localhost:9000/mybucket/data.json \
 
 If versioning is enabled, the response includes `x-amz-version-id`.
 
+## Browser POST upload
+
+`POST /{bucket}` accepts a `multipart/form-data` upload with SigV4 POST policy
+authentication. With authentication enabled, the form must contain `key`,
+`policy` (base64-encoded JSON), `x-amz-algorithm` (`AWS4-HMAC-SHA256`),
+`x-amz-credential`, `x-amz-date`, `x-amz-signature` and one `file` field. Place
+the file last. The signing user must be active and have Writer or SuperUser
+permissions; the server's configured S3 credentials can also sign forms.
+
+The policy must be unexpired and authorize the bucket, key and submitted
+fields. Exact matches, `eq`, `starts-with` and `content-length-range` are
+checked after `${filename}` substitution in every form field, including the key,
+Content-Type and redirect; the actual file size is checked as well.
+Conditions on `Content-Type` prefixes apply to every comma-separated
+type. Every submitted field needs a condition except `policy`,
+`x-amz-signature`, `file` and fields beginning with `x-ignore-`.
+
+Missing credentials, an invalid signature or unsatisfied policy return `403`.
+Unknown policy conditions are refused. Duplicate fields, incomplete multipart
+bodies, keys beginning with `/` and keys containing a `..` path segment are
+rejected before an object is stored. Uploads also respect the configured body
+size limit.
+
+Forms without a signed policy are accepted only when authentication is
+explicitly disabled with `S4_DISABLE_AUTH=1`. Changing a request's Content-Type
+does not disable authentication for DeleteObjects, S3 Select, SQL queries or
+multipart upload operations.
+
 ## GetObject
 
 Downloads an object.

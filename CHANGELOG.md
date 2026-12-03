@@ -1,3 +1,19 @@
+# Unreleased
+
+
+# v1.4.1-post-auth-fix
+
+# S3 POST Authentication Fix
+
+**Release Overview**
+S4 now enforces authentication for S3 POST operations when authentication is enabled, including browser uploads, bulk deletion, Select queries and multipart uploads.
+
+## Security
+* **S3 POST authentication:** Fixed an authentication bypass that allowed unsigned form uploads, object deletion, Select queries and multipart upload operations when authentication was enabled. Browser uploads now require a valid signed policy and write permissions, and enforce the policy constraints before storing data.
+
+## Upgrade Notes
+* **Browser uploads:** Include a valid SigV4 POST policy signed with credentials that have write permissions. Unsigned browser uploads are rejected with `403 AccessDenied` when authentication is enabled.
+
 # v1.4.0-free-space-warn
 
 # Disk Space Protection and Recovery

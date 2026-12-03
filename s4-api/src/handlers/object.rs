@@ -1934,136 +1934,132 @@ fn simple_url_decode(s: &str) -> String {
 pub async fn post_object(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
-    _headers: HeaderMap,
+    auth: Option<axum::extract::Extension<crate::auth::RequestAuth>>,
     mut multipart: axum::extract::Multipart,
 ) -> impl IntoResponse {
-    let mut key = String::new();
-    let mut policy_opt = None;
-    let mut signature = String::new();
-    let mut _algorithm = String::new();
-    let mut credential = String::new();
-    let mut _date = String::new();
+    use crate::auth::{
+        post_policy::{FormFields, PostPolicy},
+        RequestAuth,
+    };
+
+    let auth_disabled = matches!(
+        auth.as_ref().map(|auth| &auth.0),
+        Some(RequestAuth::Disabled)
+    );
+    if auth.is_none() {
+        return S3Error::AccessDenied.into_response();
+    }
+    let mut fields = FormFields::new();
     let mut file_content: Option<Vec<u8>> = None;
     let mut file_name = String::new();
-    let mut content_type = "binary/octet-stream".to_string();
-    let mut success_action_status = String::new();
-    let mut success_action_redirect = String::new();
+    let mut file_content_type = "binary/octet-stream".to_string();
+    let mut verified = None;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-
-        if name.eq_ignore_ascii_case("file") {
-            if let Some(fname) = field.file_name() {
-                file_name = fname.to_string();
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => {
+                if !auth_disabled
+                    && verified.is_none()
+                    && error.status() != StatusCode::PAYLOAD_TOO_LARGE
+                {
+                    return S3Error::AccessDenied.into_response();
+                }
+                return post_multipart_error(error);
             }
-            if let Some(ct) = field.content_type() {
-                content_type = ct.to_string();
-            }
-            if let Ok(data) = field.bytes().await {
-                file_content = Some(data.to_vec());
-            }
-            continue;
+        };
+        let name = field.name().unwrap_or_default().to_ascii_lowercase();
+        if name.is_empty() || fields.contains_key(&name) {
+            return S3Error::InvalidRequest("Duplicate or unnamed form field".into())
+                .into_response();
         }
-
-        let text = field.text().await.unwrap_or_default();
-        if name.eq_ignore_ascii_case("key") {
-            key = text;
-        } else if name.eq_ignore_ascii_case("policy") {
-            policy_opt = Some(text);
-        } else if name.eq_ignore_ascii_case("x-amz-signature") {
-            signature = text;
-        } else if name.eq_ignore_ascii_case("x-amz-credential") {
-            credential = text;
-        } else if name.eq_ignore_ascii_case("x-amz-algorithm") {
-            _algorithm = text;
-        } else if name.eq_ignore_ascii_case("x-amz-date") {
-            _date = text;
-        } else if name.eq_ignore_ascii_case("content-type") {
-            content_type = text;
-        } else if name.eq_ignore_ascii_case("success_action_status") {
-            success_action_status = text;
-        } else if name.eq_ignore_ascii_case("success_action_redirect") {
-            success_action_redirect = text;
+        if name == "file" {
+            if file_content.is_some() {
+                return S3Error::InvalidRequest("Duplicate file field".into()).into_response();
+            }
+            file_name = field.file_name().unwrap_or_default().to_string();
+            if !auth_disabled {
+                PostPolicy::expand_fields(&mut fields, &file_name);
+                let (policy, user) = match PostPolicy::authenticate(&state, &fields).await {
+                    Ok(verified) => verified,
+                    Err(error) => return error.into_response(),
+                };
+                if !user.role.can_write() {
+                    return S3Error::AccessDenied.into_response();
+                }
+                if state.index_write_state.is_poisoned() {
+                    return S3Error::ServiceUnavailable(
+                        s4_core::StorageError::IndexPoisoned.to_string(),
+                    )
+                    .into_response();
+                }
+                verified = Some((policy, user));
+            }
+            if let Some(content_type) = field.content_type() {
+                file_content_type = content_type.to_string();
+            }
+            let mut field = field;
+            let mut content = Vec::new();
+            loop {
+                match field.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.len() > state.max_upload_size.saturating_sub(content.len()) {
+                            return S3Error::EntityTooLarge.into_response();
+                        }
+                        content.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => return post_multipart_error(error),
+                }
+            }
+            file_content = Some(content);
+        } else {
+            // S3 requires the file to be the last field. Do not let fields
+            // arriving later change the identity or signed values already checked.
+            if !auth_disabled && file_content.is_some() {
+                return S3Error::InvalidRequest("The file must be the last form field".into())
+                    .into_response();
+            }
+            let value = match field.text().await {
+                Ok(value) => value,
+                Err(error) => return post_multipart_error(error),
+            };
+            fields.insert(name, value);
         }
     }
 
     let file_content = match file_content {
-        Some(fc) => fc,
-        None => return S3Error::InvalidRequest("Missing file field".to_string()).into_response(),
+        Some(content) => content,
+        None if !auth_disabled => return S3Error::AccessDenied.into_response(),
+        None => return S3Error::InvalidRequest("Missing file field".into()).into_response(),
     };
-
-    if key.is_empty() {
-        return S3Error::InvalidRequest("Missing key field".to_string()).into_response();
+    if auth_disabled {
+        // Unsigned forms can retain their existing field ordering; expand only
+        // once after all their fields have arrived as well.
+        PostPolicy::expand_fields(&mut fields, &file_name);
     }
-
-    // Resolve ${filename} placeholder in key
-    if key.contains("${filename}") {
-        let replacement = if file_name.is_empty() {
-            "file"
-        } else {
-            &file_name
+    let Some(key) = fields.get("key").filter(|key| !key.is_empty()).cloned() else {
+        return S3Error::InvalidRequest("Missing key field".into()).into_response();
+    };
+    if key.starts_with('/') || key.split('/').any(|segment| segment == "..") {
+        return S3Error::InvalidRequest("Invalid object key".into()).into_response();
+    }
+    if !auth_disabled {
+        let Some((policy, user)) = verified else {
+            return S3Error::AccessDenied.into_response();
         };
-        key = key.replace("${filename}", replacement);
-    }
-
-    // Verify Policy signature
-    if let Some(ref policy_b64) = policy_opt {
-        let cred_parts: Vec<&str> = credential.split('/').collect();
-        if cred_parts.len() >= 4 {
-            let access_key = cred_parts[0];
-            let cred_date = cred_parts[1];
-            let region = cred_parts[2];
-            let service = cred_parts[3];
-
-            // Try to find the secret key for this access key
-            let secret_key_opt: Option<String> = {
-                // First try IAM storage
-                match state.iam_storage.get_user_by_access_key_with_secret(access_key).await {
-                    Ok(Some(user)) => user.secret_key,
-                    // IAM credentials are not checked on this node now; the
-                    // environment's still are.
-                    Err(error @ s4_features::iam::IamError::NotServing(_))
-                        if access_key != state.access_key_id =>
-                    {
-                        return S3Error::ServiceUnavailable(error.to_string()).into_response();
-                    }
-                    _ => {
-                        // Fallback to legacy ENV credentials
-                        if access_key == state.access_key_id {
-                            Some(state.secret_access_key.clone())
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-
-            match secret_key_opt {
-                Some(secret) => {
-                    let signing_key = crate::auth::signature_v4::calculate_signing_key(
-                        &secret, cred_date, region, service,
-                    );
-                    let calc_sig =
-                        crate::auth::signature_v4::calculate_signature(&signing_key, policy_b64);
-                    let calc_sig_bytes = hex::decode(&calc_sig).unwrap_or_default();
-                    let recv_sig_bytes = hex::decode(&signature).unwrap_or_default();
-
-                    if !crate::auth::signature_v4::constant_time_eq(
-                        &calc_sig_bytes,
-                        &recv_sig_bytes,
-                    ) {
-                        return S3Error::SignatureDoesNotMatch.into_response();
-                    }
-                }
-                None => {
-                    return S3Error::AccessDenied.into_response();
-                }
-            }
-        } else {
+        if !user.role.can_write() {
             return S3Error::AccessDenied.into_response();
         }
+        if let Err(error) = policy.validate(&fields, &bucket, &key, file_content.len() as u64) {
+            return error.into_response();
+        }
     }
-    // If no policy is provided, allow (matches S3 behavior for anonymous uploads on public buckets)
+    let content_type = fields.get("content-type").unwrap_or(&file_content_type).clone();
+    let success_action_status = fields.get("success_action_status").cloned().unwrap_or_default();
+    let success_action_redirect =
+        fields.get("success_action_redirect").cloned().unwrap_or_default();
 
     // Write object
     if let Some(resp) = super::check_bucket_cluster(&state, &bucket).await {
@@ -2166,6 +2162,14 @@ pub async fn post_object(
             error!("POST Object failed: {:?}", e);
             super::storage_error_to_response(&e)
         }
+    }
+}
+
+fn post_multipart_error(error: axum::extract::multipart::MultipartError) -> Response {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        S3Error::EntityTooLarge.into_response()
+    } else {
+        S3Error::InvalidRequest("Invalid or incomplete multipart body".into()).into_response()
     }
 }
 
